@@ -1,15 +1,18 @@
 """Unit tests for DLM SQLAlchemy models."""
 
+# pylint: disable=protected-access
+
 import asyncio
 import os
 import uuid
 from collections.abc import AsyncGenerator
 
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
+from ska_dlm import embedded_rclone
 from ska_dlm.dlm_db import (
     ConfigType,
     DataItem,
@@ -20,6 +23,7 @@ from ska_dlm.dlm_db import (
     LocationFacility,
     LocationType,
     Migration,
+    MigrationSnapshotItem,
     MimeType,
     PhaseType,
     Storage,
@@ -27,6 +31,7 @@ from ska_dlm.dlm_db import (
     StorageInterface,
     StorageType,
 )
+from ska_dlm.dlm_migration import rclone_worker
 from ska_dlm.dlm_migration.dlm_migration_requests import _copy_data_item
 from ska_dlm.exceptions import UnmetPreconditionForOperation
 
@@ -73,6 +78,408 @@ async def test_migration_source_must_be_ready_and_not_deleted(engine):
         async with factory() as db_session:
             async with db_session.begin():
                 await db_session.execute(delete(DataItem).where(DataItem.UID.in_(uids)))
+
+
+@pytest.mark.integration_test
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["add", "uri"])
+async def test_migration_snapshot_detects_tree_changes(engine, change):
+    """The persisted copy snapshot rejects new children and changed child URIs."""
+    factory = sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+    location_id, storage_id, root_uid, child_uid, added_uid = (uuid.uuid4() for _ in range(5))
+    migration_id = None
+    try:
+        async with factory() as db_session:
+            async with db_session.begin():
+                db_session.add(
+                    Location(
+                        location_id=location_id,
+                        location_name=f"snapshot-{location_id}",
+                        location_type=LocationType.LOCAL_DEV,
+                    )
+                )
+                await db_session.flush()
+                db_session.add(
+                    Storage(
+                        storage_id=storage_id,
+                        location_id=location_id,
+                        storage_name=f"snapshot-{storage_id}",
+                        storage_type=StorageType.FILESYSTEM,
+                        storage_interface=StorageInterface.POSIX,
+                        root_directory="/",
+                    )
+                )
+                await db_session.flush()
+                db_session.add_all(
+                    [
+                        DataItem(
+                            UID=uid,
+                            storage_id=storage_id,
+                            uri=uri,
+                            item_type=item_type,
+                            item_state=ItemState.READY,
+                            deleted=False,
+                        )
+                        for uid, uri, item_type in (
+                            (root_uid, "/tree", "container"),
+                            (child_uid, "/tree/file", "file"),
+                        )
+                    ]
+                )
+                await db_session.flush()
+                db_session.add(
+                    DataItemChildren(parent_data_item_uid=root_uid, data_item_uid=child_uid)
+                )
+                migration = Migration(
+                    uid=root_uid,
+                    source_storage_id=storage_id,
+                    destination_storage_id=storage_id,
+                    destination_uid=uuid.uuid4(),
+                    destination_path="/copy",
+                )
+                db_session.add(migration)
+                await db_session.flush()
+                migration_id = migration.migration_id
+                await rclone_worker._capture_source_snapshot(db_session, migration)
+        async with factory() as db_session:
+            async with db_session.begin():
+                migration = await db_session.get(Migration, migration_id)
+                items, edges = await rclone_worker._validated_source_snapshot(
+                    db_session, migration
+                )
+                assert set(items) == {root_uid, child_uid}
+                assert set(edges) == {(root_uid, child_uid)}
+                if change == "uri":
+                    items[child_uid].uri = "/tree/renamed"
+                else:
+                    db_session.add(
+                        DataItem(
+                            UID=added_uid,
+                            storage_id=storage_id,
+                            uri="/tree/new",
+                            item_type="file",
+                            item_state=ItemState.READY,
+                            deleted=False,
+                        )
+                    )
+                    await db_session.flush()
+                    db_session.add(
+                        DataItemChildren(parent_data_item_uid=root_uid, data_item_uid=added_uid)
+                    )
+        async with factory() as db_session:
+            migration = await db_session.get(Migration, migration_id)
+            with pytest.raises(ValueError, match="tree changed"):
+                await rclone_worker._validated_source_snapshot(db_session, migration)
+    finally:
+        async with factory() as db_session:
+            async with db_session.begin():
+                await db_session.execute(
+                    delete(DataItemChildren).where(
+                        DataItemChildren.parent_data_item_uid == root_uid
+                    )
+                )
+                if migration_id is not None:
+                    await db_session.execute(
+                        delete(Migration).where(Migration.migration_id == migration_id)
+                    )
+                await db_session.execute(
+                    delete(DataItem).where(DataItem.UID.in_([root_uid, child_uid, added_uid]))
+                )
+                await db_session.execute(delete(Storage).where(Storage.storage_id == storage_id))
+                await db_session.execute(
+                    delete(Location).where(Location.location_id == location_id)
+                )
+
+
+@pytest.mark.integration_test
+@pytest.mark.asyncio
+async def test_failed_migration_reservation_rolls_back_with_outbox(engine, monkeypatch):
+    """Reservation deletion and terminal status commit atomically with the outbox."""
+    factory = sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+    location_id, storage_id, source_uid, destination_uid = (uuid.uuid4() for _ in range(4))
+    migration_id = None
+    try:
+        async with factory() as db_session:
+            async with db_session.begin():
+                db_session.add(
+                    Location(
+                        location_id=location_id,
+                        location_name=f"failure-{location_id}",
+                        location_type=LocationType.LOCAL_DEV,
+                    )
+                )
+                await db_session.flush()
+                db_session.add(
+                    Storage(
+                        storage_id=storage_id,
+                        location_id=location_id,
+                        storage_name=f"failure-{storage_id}",
+                        storage_type=StorageType.FILESYSTEM,
+                        storage_interface=StorageInterface.POSIX,
+                        root_directory="/",
+                    )
+                )
+                await db_session.flush()
+                db_session.add_all(
+                    [
+                        DataItem(
+                            UID=uid,
+                            storage_id=storage_id,
+                            uri="/file",
+                            item_state=state,
+                            deleted=False,
+                        )
+                        for uid, state in (
+                            (source_uid, ItemState.READY),
+                            (destination_uid, ItemState.INITIALISED),
+                        )
+                    ]
+                )
+                migration = Migration(
+                    uid=source_uid,
+                    destination_uid=destination_uid,
+                    source_storage_id=storage_id,
+                    destination_storage_id=storage_id,
+                    destination_path="/copy",
+                )
+                db_session.add(migration)
+                await db_session.flush()
+                migration_id = migration.migration_id
+
+        async def fail_event(**_kwargs):
+            raise RuntimeError("outbox unavailable")
+
+        original = rclone_worker.add_outbox_event
+        monkeypatch.setattr(rclone_worker, "add_outbox_event", fail_event)
+        with pytest.raises(RuntimeError, match="outbox unavailable"):
+            async with factory() as db_session:
+                async with db_session.begin():
+                    migration = await db_session.get(Migration, migration_id)
+                    await rclone_worker._finish_migration(
+                        db_session,
+                        migration,
+                        None,
+                        {"finished": True, "success": False},
+                        None,
+                        success=False,
+                    )
+        monkeypatch.setattr(rclone_worker, "add_outbox_event", original)
+        async with factory() as db_session:
+            async with db_session.begin():
+                migration = await db_session.get(Migration, migration_id)
+                reservation = await db_session.get(DataItem, destination_uid)
+                assert migration.complete is False
+                assert reservation.item_state == ItemState.INITIALISED
+                await rclone_worker._capture_source_snapshot(db_session, migration)
+                await rclone_worker._finish_migration(
+                    db_session,
+                    migration,
+                    None,
+                    {"finished": True, "success": False},
+                    None,
+                    success=False,
+                )
+                assert migration.complete is True
+                assert reservation.item_state == ItemState.DELETED
+                assert reservation.deleted is True
+                assert reservation.UID_deletion is not None
+        async with factory() as db_session:
+            count = await db_session.scalar(
+                select(func.count())  # pylint: disable=not-callable
+                .select_from(MigrationSnapshotItem)
+                .where(MigrationSnapshotItem.migration_id == migration_id)
+            )
+            assert count == 0
+    finally:
+        async with factory() as db_session:
+            async with db_session.begin():
+                if migration_id is not None:
+                    await db_session.execute(
+                        text("DELETE FROM dlm.outbox WHERE payload ->> 'migration_id' = :id"),
+                        {"id": str(migration_id)},
+                    )
+                    await db_session.execute(
+                        delete(Migration).where(Migration.migration_id == migration_id)
+                    )
+                await db_session.execute(
+                    delete(DataItem).where(DataItem.UID.in_([source_uid, destination_uid]))
+                )
+                await db_session.execute(delete(Storage).where(Storage.storage_id == storage_id))
+                await db_session.execute(
+                    delete(Location).where(Location.location_id == location_id)
+                )
+
+
+@pytest.mark.integration_test
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["tree", "outbox", "replacement"])
+async def test_local_publication_recovers_after_database_rollback(
+    engine, tmp_path, monkeypatch, failure
+):  # pylint: disable=too-many-locals,too-many-statements
+    """A durable local-file receipt permits retry after a real transaction rolls back."""
+    library = os.getenv("DLM_RCLONE_LIBRARY_PATH", "/usr/local/lib/librclone.so")
+    if not os.path.isfile(library):
+        pytest.skip("librclone is not installed")
+    factory = sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+    location_id, source_id, destination_id, source_uid, destination_uid = (
+        uuid.uuid4() for _ in range(5)
+    )
+    execution_id = uuid.uuid4()
+    migration_id = None
+    stage = tmp_path / "stage"
+    final = tmp_path / "destination"
+    stage.write_bytes(b"publication-recovery")
+    config = {
+        "name": f"recovery-{destination_id}",
+        "type": "local",
+        "root_path": str(tmp_path),
+        "parameters": {},
+    }
+    worker_state = {"staging_path": "/stage", "publication_pending": True, "snapshot_ready": True}
+    status = {"finished": True, "success": True, "_dlm_worker": worker_state}
+    rclone = embedded_rclone.Rclone(library)
+    original_config_path = rclone.rpc("config/paths")["config"]
+    try:
+        rclone.rpc("config/setpath", path=str(tmp_path / "rclone.conf"))
+        async with factory() as db_session:
+            async with db_session.begin():
+                db_session.add(
+                    Location(
+                        location_id=location_id,
+                        location_name=f"recovery-{location_id}",
+                        location_type=LocationType.LOCAL_DEV,
+                    )
+                )
+                await db_session.flush()
+                db_session.add_all(
+                    [
+                        Storage(
+                            storage_id=storage_id,
+                            location_id=location_id,
+                            storage_name=f"recovery-{storage_id}",
+                            storage_type=StorageType.FILESYSTEM,
+                            storage_interface=StorageInterface.POSIX,
+                            root_directory="/",
+                        )
+                        for storage_id in (source_id, destination_id)
+                    ]
+                )
+                await db_session.flush()
+                db_session.add_all(
+                    [
+                        StorageConfig(
+                            storage_id=destination_id, config_type=ConfigType.RCLONE, config=config
+                        ),
+                        DataItem(
+                            UID=source_uid,
+                            storage_id=source_id,
+                            uri="/source",
+                            item_type="file",
+                            item_state=ItemState.READY,
+                            deleted=False,
+                        ),
+                        DataItem(
+                            UID=destination_uid,
+                            storage_id=destination_id,
+                            uri="/destination",
+                            item_type="file",
+                            item_state=ItemState.INITIALISED,
+                            deleted=False,
+                        ),
+                    ]
+                )
+                migration = Migration(
+                    uid=source_uid,
+                    destination_uid=destination_uid,
+                    source_storage_id=source_id,
+                    destination_storage_id=destination_id,
+                    destination_path="/destination",
+                    execution_id=execution_id,
+                    job_status=status,
+                )
+                db_session.add(migration)
+                await db_session.flush()
+                migration_id = migration.migration_id
+                await rclone_worker._capture_source_snapshot(db_session, migration)
+        async with factory() as db_session:
+            async with db_session.begin():
+                migration = await db_session.get(Migration, migration_id)
+                await rclone_worker._finish_migration(
+                    db_session, migration, rclone, migration.job_status, None, success=True
+                )
+        assert not stage.exists()
+        assert final.read_bytes() == b"publication-recovery"
+        async with factory() as db_session:
+            migration = await db_session.get(Migration, migration_id)
+            assert migration.complete is False
+            assert migration.job_status["_dlm_worker"]["publication_receipt"]["identity"]["inode"]
+
+        if failure == "replacement":
+            other = tmp_path / "unrelated"
+            other.write_bytes(b"unrelated destination")
+            other.replace(final)
+            async with factory() as db_session:
+                async with db_session.begin():
+                    migration = await db_session.get(Migration, migration_id)
+                    reservation = await db_session.get(DataItem, destination_uid)
+                    await rclone_worker._finish_migration(
+                        db_session, migration, rclone, migration.job_status, None, success=True
+                    )
+                    assert migration.complete is False
+                    assert migration.job_status["reconciliation_required"] is True
+                    assert reservation.item_state == ItemState.INITIALISED
+            assert final.read_bytes() == b"unrelated destination"
+            return
+
+        async def fail(*_args, **_kwargs):
+            raise RuntimeError("injected database failure")
+
+        target = "_create_destination_tree" if failure == "tree" else "add_outbox_event"
+        original = getattr(rclone_worker, target)
+        monkeypatch.setattr(rclone_worker, target, fail)
+        with pytest.raises(RuntimeError, match="injected"):
+            async with factory() as db_session:
+                async with db_session.begin():
+                    migration = await db_session.get(Migration, migration_id)
+                    await rclone_worker._finish_migration(
+                        db_session, migration, rclone, migration.job_status, None, success=True
+                    )
+        monkeypatch.setattr(rclone_worker, target, original)
+        async with factory() as db_session:
+            async with db_session.begin():
+                migration = await db_session.get(Migration, migration_id)
+                reservation = await db_session.get(DataItem, destination_uid)
+                assert reservation.item_state == ItemState.INITIALISED
+                await rclone_worker._finish_migration(
+                    db_session, migration, rclone, migration.job_status, None, success=True
+                )
+                assert migration.complete is True
+                assert reservation.item_state == ItemState.READY
+    finally:
+        rclone.rpc("config/setpath", path=original_config_path)
+        rclone.close()
+        async with factory() as db_session:
+            async with db_session.begin():
+                if migration_id is not None:
+                    await db_session.execute(
+                        text("DELETE FROM dlm.outbox WHERE payload ->> 'migration_id' = :id"),
+                        {"id": str(migration_id)},
+                    )
+                    await db_session.execute(
+                        delete(Migration).where(Migration.migration_id == migration_id)
+                    )
+                await db_session.execute(
+                    delete(DataItem).where(DataItem.UID.in_([source_uid, destination_uid]))
+                )
+                await db_session.execute(
+                    delete(StorageConfig).where(StorageConfig.storage_id == destination_id)
+                )
+                await db_session.execute(
+                    delete(Storage).where(Storage.storage_id.in_([source_id, destination_id]))
+                )
+                await db_session.execute(
+                    delete(Location).where(Location.location_id == location_id)
+                )
 
 
 @pytest.mark.integration_test

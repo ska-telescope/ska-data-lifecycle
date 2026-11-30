@@ -22,6 +22,7 @@ async def test_remote_retry_reuses_staging_path(monkeypatch):
         uid=source_uid,
         source_storage_id=uuid.uuid4(),
         destination_storage_id=uuid.uuid4(),
+        destination_path="/destination/file",
         job_id=27,
         execution_id=uuid.uuid4(),
         host_id="worker-1",
@@ -48,7 +49,11 @@ async def test_remote_retry_reuses_staging_path(monkeypatch):
     async def load_context(_session, _migration):
         return rows
 
+    async def validate_snapshot(_session, _migration):
+        return {source_uid: source}, []
+
     monkeypatch.setattr(rclone_worker, "_load_copy_context", load_context)
+    monkeypatch.setattr(rclone_worker, "_validated_source_snapshot", validate_snapshot)
     worker_state = {
         "staging_path": "/destination/file.staging",
         "source_fingerprint": "same",

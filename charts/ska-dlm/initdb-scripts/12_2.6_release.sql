@@ -1,0 +1,1 @@
+../../../setup/DB/12_2.6_release.sql

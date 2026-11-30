@@ -87,14 +87,7 @@ services:
     command:
       - |
         mkdir -p /keys
-        if [ -s /keys/id_rsa ] && [ -s /keys/id_rsa.pub ]; then
-          echo "SSH key pair already exists; leaving it unchanged"
-        elif [ -e /keys/id_rsa ] || [ -e /keys/id_rsa.pub ]; then
-          echo "Incomplete SSH key pair in rclone-ssh-keys volume" >&2
-          exit 1
-        else
-          ensure-rclone-ssh-key /keys
-        fi
+        SSH_KEY_ALLOWED_GROUP=1000 ensure-rclone-ssh-key /keys
         chown 0:1000 /keys/id_rsa
         chmod 640 /keys/id_rsa
         chmod 644 /keys/id_rsa.pub

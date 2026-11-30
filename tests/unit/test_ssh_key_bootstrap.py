@@ -34,12 +34,13 @@ def _fake_ssh_keygen(fake_bin: Path) -> None:
     executable.write_text(
         "#!/bin/sh\n"
         'echo called >> "$SSH_KEYGEN_CALLS"\n'
+        'if [ "$1" = "-y" ]; then echo "ssh-rsa fakekey derived"; exit 0; fi\n'
         'while [ "$#" -gt 0 ]; do\n'
         '  if [ "$1" = "-f" ]; then shift; key_file=$1; fi\n'
         "  shift\n"
         "done\n"
         'printf private > "$key_file"\n'
-        'printf public > "$key_file.pub"\n',
+        'printf "ssh-rsa fakekey generated" > "$key_file.pub"\n',
         encoding="utf-8",
     )
     executable.chmod(0o755)
@@ -55,27 +56,82 @@ def test_bootstrap_generates_a_missing_pair(tmp_path):
 
     assert result.returncode == 0
     assert (key_dir / "id_rsa").read_text(encoding="utf-8") == "private"
-    assert (key_dir / "id_rsa.pub").read_text(encoding="utf-8") == "public"
+    assert (key_dir / "id_rsa.pub").read_text(encoding="utf-8") == "ssh-rsa fakekey generated"
     assert stat.S_IMODE((key_dir / "id_rsa").stat().st_mode) == 0o600
     assert stat.S_IMODE((key_dir / "id_rsa.pub").stat().st_mode) == 0o644
-    assert (fake_bin / "calls").read_text(encoding="utf-8") == "called\n"
+    assert (fake_bin / "calls").read_text(encoding="utf-8") == "called\ncalled\n"
 
 
 def test_bootstrap_leaves_an_existing_pair_unchanged(tmp_path):
-    """Keep an existing pair without invoking ssh-keygen."""
+    """Keep an existing pair after deriving and comparing its public key."""
     fake_bin = tmp_path / "bin"
     _fake_ssh_keygen(fake_bin)
     key_dir = tmp_path / "keys"
     key_dir.mkdir()
     (key_dir / "id_rsa").write_text("existing-private", encoding="utf-8")
-    (key_dir / "id_rsa.pub").write_text("existing-public", encoding="utf-8")
+    (key_dir / "id_rsa").chmod(0o600)
+    (key_dir / "id_rsa.pub").write_text("ssh-rsa fakekey existing", encoding="utf-8")
 
     result = _run_bootstrap(key_dir, fake_bin)
 
     assert result.returncode == 0
     assert (key_dir / "id_rsa").read_text(encoding="utf-8") == "existing-private"
-    assert (key_dir / "id_rsa.pub").read_text(encoding="utf-8") == "existing-public"
-    assert not (fake_bin / "calls").exists()
+    assert (key_dir / "id_rsa.pub").read_text(encoding="utf-8") == "ssh-rsa fakekey existing"
+    assert (fake_bin / "calls").read_text(encoding="utf-8") == "called\n"
+
+
+@pytest.mark.parametrize("failure", ["mismatch", "malformed", "permissions"])
+def test_bootstrap_rejects_invalid_existing_real_keys_without_modification(tmp_path, failure):
+    """Reject mismatched, unreadable, or insecure keys without replacing them."""
+    if not shutil.which("ssh-keygen"):
+        pytest.skip("ssh-keygen is not installed")
+    key_dir = tmp_path / "keys"
+    key_dir.mkdir()
+    private = key_dir / "id_rsa"
+    public = key_dir / "id_rsa.pub"
+    subprocess.run(
+        ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(private)],
+        check=True,
+    )
+    if failure == "mismatch":
+        other = tmp_path / "other"
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(other)], check=True
+        )
+        public.write_bytes(other.with_suffix(".pub").read_bytes())
+    elif failure == "malformed":
+        private.write_text("invalid", encoding="utf-8")
+    else:
+        private.chmod(0o644)
+    before = (private.read_bytes(), public.read_bytes(), stat.S_IMODE(private.stat().st_mode))
+    result = subprocess.run(
+        ["sh", str(SCRIPT), str(key_dir)], capture_output=True, text=True, check=False
+    )
+    assert result.returncode != 0
+    assert (
+        private.read_bytes(),
+        public.read_bytes(),
+        stat.S_IMODE(private.stat().st_mode),
+    ) == before
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o640])
+def test_bootstrap_accepts_matching_real_key_with_controlled_permissions(tmp_path, mode):
+    """Accept matching keys without altering their content or permissions."""
+    if not shutil.which("ssh-keygen"):
+        pytest.skip("ssh-keygen is not installed")
+    key_dir = tmp_path / "keys"
+    key_dir.mkdir()
+    private = key_dir / "id_rsa"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(private)], check=True)
+    private.chmod(mode)
+    before = (private.read_bytes(), private.with_suffix(".pub").read_bytes())
+    result = subprocess.run(
+        ["sh", str(SCRIPT), str(key_dir)], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    assert (private.read_bytes(), private.with_suffix(".pub").read_bytes()) == before
+    assert stat.S_IMODE(private.stat().st_mode) == mode
 
 
 def test_bootstrap_fails_on_an_incomplete_pair_without_overwriting(tmp_path):
@@ -94,7 +150,9 @@ def test_bootstrap_fails_on_an_incomplete_pair_without_overwriting(tmp_path):
     assert not (fake_bin / "calls").exists()
 
 
-@pytest.mark.parametrize("existing", ["missing", "complete", "incomplete", "api-error"])
+@pytest.mark.parametrize(
+    "existing", ["missing", "complete", "mismatch", "incomplete", "api-error"]
+)
 def test_helm_bootstrap_secret_handling(tmp_path, existing):  # pylint: disable=too-many-locals
     """Run the rendered hook scripts against a fake API without exposing key material."""
     if not shutil.which("helm"):
@@ -130,8 +188,12 @@ def test_helm_bootstrap_secret_handling(tmp_path, existing):  # pylint: disable=
         'if [ "$1" = create ]; then echo created >> "$KUBECTL_CALLS"; exit 0; fi\n'
         'case "$*" in\n'
         '  *--output=name*) [ "$SECRET_STATE" = missing ] || echo secret/name ;;\n'
-        '  *id_rsa\\\\.pub*) [ "$SECRET_STATE" = complete ] && printf public ;;\n'
-        "  *id_rsa*) printf private ;;\n"
+        "  *id_rsa\\\\.pub*)\n"
+        '    if [ "$SECRET_STATE" = complete ]; then\n'
+        '      printf "ssh-rsa fakekey public" | base64; fi\n'
+        '    if [ "$SECRET_STATE" = mismatch ]; then\n'
+        '      printf "ssh-rsa other public" | base64; fi ;;\n'
+        "  *id_rsa*) printf private | base64 ;;\n"
         "esac\n"
         "exit 0\n",
         encoding="utf-8",
@@ -162,11 +224,11 @@ def test_helm_bootstrap_secret_handling(tmp_path, existing):  # pylint: disable=
     assert all(
         "private" not in result.stdout and "public" not in result.stdout for result in results
     )
-    if existing in {"incomplete", "api-error"}:
+    if existing in {"incomplete", "api-error", "mismatch"}:
         assert results[-1].returncode != 0
-        assert not (fake_bin / "calls").exists()
+        assert (fake_bin / "calls").exists() is (existing == "mismatch")
         assert not (fake_bin / "kubectl-calls").exists()
     else:
         assert len(results) == 3 and all(result.returncode == 0 for result in results)
-        assert (fake_bin / "calls").exists() is (existing == "missing")
+        assert (fake_bin / "calls").exists()
         assert (fake_bin / "kubectl-calls").exists() is (existing == "missing")

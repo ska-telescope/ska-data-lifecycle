@@ -132,7 +132,16 @@ def _migration_to_dict(migration: Migration) -> dict:
 
 def _storage_remote_path(root_directory: str, remote_path: str) -> str:
     """Resolve a storage-relative path beneath its configured root directory."""
-    return posixpath.normpath(posixpath.join(root_directory or "/", remote_path.lstrip("/")))
+    root = posixpath.normpath(root_directory or "/")
+    relative = posixpath.normpath(remote_path.lstrip("/"))
+    if relative == ".." or relative.startswith("../"):
+        raise ValueError(f"Destination path {remote_path!r} is outside storage root {root!r}")
+    resolved = posixpath.normpath(posixpath.join(root, relative))
+    absolute_root = posixpath.normpath(f"/{root.lstrip('/')}")
+    absolute_resolved = posixpath.normpath(f"/{resolved.lstrip('/')}")
+    if posixpath.commonpath((absolute_root, absolute_resolved)) != absolute_root:
+        raise ValueError(f"Destination path {remote_path!r} is outside storage root {root!r}")
+    return resolved
 
 
 def _destination_paths_overlap(left: str, right: str, root_directory: str) -> bool:
@@ -381,7 +390,7 @@ async def copy_data_item(  # noqa: C901
         ) from exc
 
 
-async def _copy_data_item(  # noqa: C901
+async def _copy_data_item(  # noqa: C901  # pylint: disable=too-many-statements
     session: AsyncSession,
     item_name: str = "",
     oid: str = "",
@@ -440,6 +449,8 @@ async def _copy_data_item(  # noqa: C901
             raise UnmetPreconditionForOperation("Data item already has an active migration")
         if source_item.storage_id is None:
             raise UnmetPreconditionForOperation("Data item is not associated with a storage")
+        if not source_item.uri or not source_item.uri.strip():
+            raise UnmetPreconditionForOperation("Data item has no URI to copy")
 
         source_storage = aliased(Storage)
         destination_storage = aliased(Storage)
@@ -480,8 +491,10 @@ async def _copy_data_item(  # noqa: C901
         ) = storage_result
 
         destination_path = path or source_item.uri
-        if not destination_path:
-            raise UnmetPreconditionForOperation("Data item has no URI to copy")
+        try:
+            _storage_remote_path(destination_storage_row.root_directory or "/", destination_path)
+        except ValueError as exc:
+            raise UnmetPreconditionForOperation(str(exc)) from exc
 
         # Check for overlapping migrations and acquire advisory lock for destination storage
         lock_key = int.from_bytes(destination_storage_row.storage_id.bytes[:8], "big", signed=True)

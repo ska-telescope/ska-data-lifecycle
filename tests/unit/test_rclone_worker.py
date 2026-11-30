@@ -1,6 +1,6 @@
 """Tests for Rclone migration-worker helpers."""
 
-# pylint: disable=too-many-lines
+# pylint: disable=protected-access,too-many-lines
 
 import os
 import time
@@ -115,6 +115,75 @@ def test_storage_remote_path_includes_storage_root():
     assert _storage_remote_path("/archive/root", "/destination/file") == (
         "/archive/root/destination/file"
     )
+
+
+@pytest.mark.parametrize("root", ["/archive/root", "archive/root", "/", "."])
+@pytest.mark.parametrize("path", ["../outside", "a/../../outside", "/../../outside"])
+def test_storage_remote_path_rejects_traversal(root, path):
+    """Traversal cannot escape the configured storage root."""
+    with pytest.raises(ValueError, match="outside storage root"):
+        _storage_remote_path(root, path)
+
+
+@pytest.mark.parametrize("root", ["/archive/root", "archive/root", "/", "."])
+def test_storage_remote_path_accepts_in_root_normalization(root):
+    """A parent component may normalize within the storage root."""
+    assert _storage_remote_path(root, "/directory/../file") == _storage_remote_path(root, "file")
+
+
+@pytest.mark.parametrize("case", ["valid", "extra", "missing", "wrong_type", "unsafe"])
+def test_staging_tree_matches_snapshot(case):
+    """Container publication requires exactly the registered staged files."""
+    root_uid, child_uid = uuid.uuid4(), uuid.uuid4()
+    items = {
+        root_uid: DataItem(UID=root_uid, uri="/source", item_type="container"),
+        child_uid: DataItem(UID=child_uid, uri="/source/file", item_type="file"),
+    }
+    entries = {
+        "valid": [{"Name": "file", "IsDir": False}],
+        "extra": [{"Name": "file", "IsDir": False}, {"Name": "other", "IsDir": False}],
+        "missing": [],
+        "wrong_type": [{"Name": "file", "IsDir": True}],
+        "unsafe": [{"Name": "../other", "IsDir": False}],
+    }
+    rclone = mock.Mock()
+    rclone.rpc.return_value = {"list": entries[case]}
+    if case == "valid":
+        rclone_worker._verify_staging_tree(
+            rclone, {"name": "destination"}, "/", "/stage", items, root_uid
+        )
+    else:
+        with pytest.raises(ValueError):
+            rclone_worker._verify_staging_tree(
+                rclone, {"name": "destination"}, "/", "/stage", items, root_uid
+            )
+    assert all(call.args[0] != "operations/hashsum" for call in rclone.rpc.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_terminal_failure_resolves_only_the_reserved_destination():
+    """A permanent failure marks its unused reservation as deleted."""
+    destination_id, uid = uuid.uuid4(), uuid.uuid4()
+    reservation = DataItem(
+        UID=uid, storage_id=destination_id, item_state=ItemState.INITIALISED, deleted=False
+    )
+    migration = SimpleNamespace(destination_uid=uid, destination_storage_id=destination_id)
+
+    class Session:  # pylint: disable=too-few-public-methods
+        """Return the matching reservation."""
+
+        async def scalar(self, _statement):
+            """Load the reserved data item."""
+            return reservation
+
+    await rclone_worker._resolve_failed_reservation(Session(), migration)
+    assert reservation.item_state == ItemState.DELETED
+    assert reservation.deleted is True
+    assert reservation.UID_deletion is not None
+    reservation.item_state = ItemState.READY
+    with pytest.raises(ValueError, match="not its unused reservation"):
+        await rclone_worker._resolve_failed_reservation(Session(), migration)
+    assert reservation.item_state == ItemState.READY
 
 
 def test_stage_path_is_stable_and_separate_from_destination():
@@ -276,7 +345,9 @@ def test_real_rclone_stages_and_publishes_file(tmp_path):
         rclone.close()
 
 
-def test_real_rclone_container_retry_replaces_same_metadata_file(tmp_path):
+def test_real_rclone_container_retry_replaces_same_metadata_file(
+    tmp_path,
+):  # pylint: disable=too-many-locals
     """The RC job option forces a staged retry to replace an apparently unchanged file."""
     library_path = os.getenv("DLM_RCLONE_LIBRARY_PATH", "/usr/local/lib/librclone.so")
     if not os.path.isfile(library_path):
@@ -288,6 +359,8 @@ def test_real_rclone_container_retry_replaces_same_metadata_file(tmp_path):
     source = source_root / "container" / "data"
     staged = destination_root / "stage" / "data"
     source.write_text("new content", encoding="utf-8")
+    (source_root / "container" / "nested").mkdir()
+    (source_root / "container" / "nested" / "deep").write_text("deep", encoding="utf-8")
     staged.write_text("old content", encoding="utf-8")
     os.utime(staged, ns=(source.stat().st_atime_ns, source.stat().st_mtime_ns))
     name = uuid.uuid4().hex
@@ -337,6 +410,20 @@ def test_real_rclone_container_retry_replaces_same_metadata_file(tmp_path):
                 pytest.fail("Rclone container retry did not finish")
             time.sleep(0.05)
         assert staged.read_text(encoding="utf-8") == "new content"
+        root_uid, child_uid, nested_uid = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+        items = {
+            root_uid: DataItem(UID=root_uid, uri="/container", item_type="container"),
+            child_uid: DataItem(UID=child_uid, uri="/container/data", item_type="file"),
+            nested_uid: DataItem(UID=nested_uid, uri="/container/nested/deep", item_type="file"),
+        }
+        rclone_worker._verify_staging_tree(
+            rclone, destination_config, "/", "/stage", items, root_uid
+        )
+        (destination_root / "stage" / "extra").write_text("extra", encoding="utf-8")
+        with pytest.raises(ValueError, match="Unexpected staged file"):
+            rclone_worker._verify_staging_tree(
+                rclone, destination_config, "/", "/stage", items, root_uid
+            )
     finally:
         rclone.rpc("config/setpath", path=original_config_path)
         rclone.close()
@@ -571,7 +658,7 @@ async def test_destination_tree_preserves_existing_file_checksums(monkeypatch):
     async def load_tree(_session, _uid):
         return {root_uid: root, child_uid: child}, [(root_uid, child_uid)]
 
-    monkeypatch.setattr(rclone_worker, "_load_source_tree", load_tree)
+    monkeypatch.setattr(rclone_worker, "_validated_source_snapshot", load_tree)
     await rclone_worker._create_destination_tree(Session(), migration, root, storage)
 
     assert {(item.uri, item.item_checksum, item.checksum_method) for item in added} == {
@@ -654,7 +741,9 @@ async def test_copy_does_not_change_source_item_state():
     storage_rows = (
         SimpleNamespace(storage_id=source_storage_id, root_directory="/"),
         SimpleNamespace(config_id=1),
-        SimpleNamespace(storage_id=destination_storage_id, storage_phase=PhaseType.SOLID),
+        SimpleNamespace(
+            storage_id=destination_storage_id, storage_phase=PhaseType.SOLID, root_directory="/"
+        ),
         SimpleNamespace(config_id=2),
     )
     session = _MigrationSession(source_item, storage_rows=storage_rows)
@@ -667,6 +756,45 @@ async def test_copy_does_not_change_source_item_state():
     )
 
     assert source_item.item_state == ItemState.READY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("uri", [None, "", "   "])
+@pytest.mark.parametrize("path", ["", "/destination"])
+async def test_copy_rejects_missing_source_uri_even_with_destination_override(uri, path):
+    """A destination override cannot substitute for an absent source URI."""
+    source = DataItem(
+        UID=uuid.uuid4(), storage_id=uuid.uuid4(), uri=uri, item_state=ItemState.READY
+    )
+    session = _MigrationSession(source)
+    with pytest.raises(UnmetPreconditionForOperation, match="no URI"):
+        await dlm_migration_requests._copy_data_item(
+            session, uid=str(source.UID), destination_id=str(uuid.uuid4()), path=path
+        )
+    assert not session.added
+
+
+@pytest.mark.asyncio
+async def test_copy_rejects_escaping_destination_without_reservations():
+    """Containment is checked even when no migration has reserved a path."""
+    source = DataItem(
+        UID=uuid.uuid4(), storage_id=uuid.uuid4(), uri="/file", item_state=ItemState.READY
+    )
+    destination_id = uuid.uuid4()
+    session = _MigrationSession(
+        source,
+        storage_rows=(
+            SimpleNamespace(storage_id=source.storage_id),
+            SimpleNamespace(config_id=1),
+            SimpleNamespace(storage_id=destination_id, root_directory="/root"),
+            SimpleNamespace(config_id=2),
+        ),
+    )
+    with pytest.raises(UnmetPreconditionForOperation, match="outside storage root"):
+        await dlm_migration_requests._copy_data_item(
+            session, uid=str(source.UID), destination_id=str(destination_id), path="../outside"
+        )
+    assert not session.added
 
 
 @pytest.mark.asyncio
@@ -904,6 +1032,8 @@ async def test_legacy_job_fails_with_outbox_without_touching_payload(monkeypatch
         uid=None,
         destination_uid=uuid.uuid4(),
         destination_path="/existing",
+        job_status=None,
+        complete=False,
     )
     events = []
 
@@ -931,8 +1061,8 @@ async def test_legacy_job_fails_with_outbox_without_touching_payload(monkeypatch
     monkeypatch.setattr(rclone_worker, "_migration_to_dict", lambda item: dict(item.job_status))
     destination_uid = migration.destination_uid
     assert await _dispatch_migration(Session, 1, object(), "worker-1")
-    assert migration.complete is True
-    assert migration.job_status["success"] is False
+    assert migration.complete is False
+    assert migration.job_status["reconciliation_required"] is True
     assert "Stop the old daemon" in migration.job_status["error"]
     assert migration.destination_uid == destination_uid
     assert len(events) == 1

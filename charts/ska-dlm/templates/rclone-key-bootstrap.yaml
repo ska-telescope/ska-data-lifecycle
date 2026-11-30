@@ -74,15 +74,23 @@ spec:
               existing_secret="$(kubectl get secret "$SSH_KEY_SECRET_NAME" \
                 --namespace "$POD_NAMESPACE" --ignore-not-found --output=name)"
               if [ -n "$existing_secret" ]; then
-                if ! kubectl get secret "$SSH_KEY_SECRET_NAME" --namespace "$POD_NAMESPACE" \
-                  --output=jsonpath='{.data.id_rsa}' | grep -q . ||
-                  ! kubectl get secret "$SSH_KEY_SECRET_NAME" --namespace "$POD_NAMESPACE" \
-                    --output=jsonpath='{.data.id_rsa\.pub}' | grep -q .; then
+                umask 077
+                decode_key() {
+                  base64 -d < "$1" > "$2" 2>/dev/null || base64 -D < "$1" > "$2" 2>/dev/null
+                }
+                kubectl get secret "$SSH_KEY_SECRET_NAME" --namespace "$POD_NAMESPACE" \
+                  --output=jsonpath='{.data.id_rsa}' > /keys/private.base64
+                kubectl get secret "$SSH_KEY_SECRET_NAME" --namespace "$POD_NAMESPACE" \
+                  --output=jsonpath='{.data.id_rsa\.pub}' > /keys/public.base64
+                if [ ! -s /keys/private.base64 ] || [ ! -s /keys/public.base64 ] ||
+                  ! decode_key /keys/private.base64 /keys/id_rsa ||
+                  ! decode_key /keys/public.base64 /keys/id_rsa.pub ||
+                  [ ! -s /keys/id_rsa ] || [ ! -s /keys/id_rsa.pub ]; then
                   echo "Existing SSH key Secret is missing a key-pair file" >&2
                   exit 1
                 fi
-                echo "SSH key Secret already exists; leaving it unchanged"
-                touch /keys/existing
+                rm -f /keys/private.base64 /keys/public.base64
+                touch /keys/existing-candidate
               fi
           env:
             - name: SSH_KEY_SECRET_NAME
@@ -100,12 +108,24 @@ spec:
           command: ["/bin/sh", "-ec"]
           args:
             - |
-              if [ -e /keys/existing ]; then
-                exit 0
-              fi
               umask 077
-              ssh-keygen -q -t rsa -b 4096 -N '' -f /keys/id_rsa
-              test -s /keys/id_rsa && test -s /keys/id_rsa.pub
+              if [ ! -e /keys/existing-candidate ]; then
+                ssh-keygen -q -t rsa -b 4096 -N '' -f /keys/id_rsa
+              fi
+              if [ ! -s /keys/id_rsa ] || [ ! -s /keys/id_rsa.pub ] ||
+                ! derived="$(ssh-keygen -y -P '' -f /keys/id_rsa 2>/dev/null)"; then
+                echo "Unable to validate SSH key pair" >&2
+                exit 1
+              fi
+              derived_fields="$(printf '%s\n' "$derived" | awk 'NF >= 2 { print $1, $2; exit }')"
+              public_fields="$(awk 'NF >= 2 { print $1, $2; exit }' /keys/id_rsa.pub)"
+              if [ -z "$derived_fields" ] || [ "$derived_fields" != "$public_fields" ]; then
+                echo "SSH key pair does not match" >&2
+                exit 1
+              fi
+              if [ -e /keys/existing-candidate ]; then
+                touch /keys/existing
+              fi
           volumeMounts:
             - name: keys
               mountPath: /keys

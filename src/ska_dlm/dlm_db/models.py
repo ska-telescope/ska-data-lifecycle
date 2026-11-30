@@ -378,6 +378,36 @@ class Migration(Base):
     destination_storage = relationship("Storage", foreign_keys=[destination_storage_id])
 
 
+class MigrationSnapshotItem(Base):
+    """Source item metadata captured before a migration copy."""
+
+    # pylint: disable=too-few-public-methods
+    __tablename__ = "migration_snapshot_item"
+    __table_args__ = {"schema": "dlm"}
+
+    migration_id = Column(
+        BigInteger, ForeignKey("dlm.migration.migration_id", ondelete="CASCADE"), primary_key=True
+    )
+    source_uid = Column(UUID(as_uuid=True), primary_key=True)
+    uri = Column(String, nullable=False)
+    item_type = Column(String, nullable=False)
+    storage_id = Column(UUID(as_uuid=True), nullable=False)
+
+
+class MigrationSnapshotEdge(Base):
+    """A parent-child edge captured before a migration copy."""
+
+    # pylint: disable=too-few-public-methods
+    __tablename__ = "migration_snapshot_edge"
+    __table_args__ = {"schema": "dlm"}
+
+    migration_id = Column(
+        BigInteger, ForeignKey("dlm.migration.migration_id", ondelete="CASCADE"), primary_key=True
+    )
+    parent_uid = Column(UUID(as_uuid=True), primary_key=True)
+    child_uid = Column(UUID(as_uuid=True), primary_key=True)
+
+
 class Outbox(Base):
     """Represents transactional outbox events to be sent to RabbitMQ."""
 

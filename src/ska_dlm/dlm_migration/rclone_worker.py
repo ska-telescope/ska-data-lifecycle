@@ -8,12 +8,14 @@ import os
 import posixpath
 import random
 import socket
+import stat
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, delete, literal, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import aliased, sessionmaker
@@ -23,6 +25,8 @@ from ska_dlm.dlm_db import (
     DataItem,
     DataItemChildren,
     Migration,
+    MigrationSnapshotEdge,
+    MigrationSnapshotItem,
     Storage,
     StorageConfig,
     get_async_database_url,
@@ -160,6 +164,13 @@ async def _prepare_remote_retry(
         staging_path = worker_state.get("staging_path")
         if not isinstance(staging_path, str) or not staging_path:
             raise ValueError("Remote retry is missing its staging path")
+        if not source_item.uri or not source_item.uri.strip():
+            raise ValueError("Remote retry is missing its source URI")
+        if not migration.destination_path:
+            raise ValueError("Remote retry is missing its destination path")
+        _storage_remote_path(destination_storage.root_directory or "/", migration.destination_path)
+        _storage_remote_path(destination_storage.root_directory or "/", staging_path)
+        await _validated_source_snapshot(session, migration)
 
         # This resubmits a full copy to the stable staging key; Rclone does not resume
         # the previous multipart upload.
@@ -329,52 +340,194 @@ def _item_copy_values(
 async def _load_source_tree(
     session: AsyncSession, root_uid: uuid.UUID
 ) -> tuple[dict[uuid.UUID, DataItem], list[tuple[uuid.UUID, uuid.UUID]]]:
-    """Load all data items and parent-child edges reachable from a root item."""
-    items = {root_uid: await session.scalar(select(DataItem).where(DataItem.UID == root_uid))}
-    if items[root_uid] is None:
-        return {}, []
-
-    edges: set[tuple[uuid.UUID, uuid.UUID]] = set()
-    frontier = [root_uid]
-    while frontier:
-        result = await session.execute(
-            select(
-                DataItemChildren.parent_data_item_uid,
-                DataItemChildren.data_item_uid,
-            )
-            .where(DataItemChildren.parent_data_item_uid.in_(frontier))
-            .with_for_update()
+    """Load reachable items and edges in one consistent database statement."""
+    links = (
+        select(
+            DataItemChildren.parent_data_item_uid.label("parent_uid"),
+            DataItemChildren.data_item_uid.label("child_uid"),
         )
-        new_uids: set[uuid.UUID] = set()
-        for parent_uid, child_uid in result:
+        .union(select(DataItem.parents, DataItem.UID).where(DataItem.parents.is_not(None)))
+        .cte("source_links")
+    )
+    tree = select(literal(root_uid, type_=PG_UUID(as_uuid=True)).label("uid")).cte(
+        "source_tree", recursive=True
+    )
+    tree = tree.union(select(links.c.child_uid).join(tree, links.c.parent_uid == tree.c.uid))
+    result = await session.execute(
+        select(DataItem, links.c.parent_uid, links.c.child_uid)
+        .join(tree, DataItem.UID == tree.c.uid)
+        .outerjoin(links, links.c.parent_uid == DataItem.UID)
+        .execution_options(populate_existing=True)
+    )
+    items = {}
+    edges = set()
+    for item, parent_uid, child_uid in result:
+        items[item.UID] = item
+        if parent_uid is not None:
             edges.add((parent_uid, child_uid))
-            if child_uid not in items:
-                new_uids.add(child_uid)
-        # Read the legacy parents column as well while older rows may still use it.
-        legacy_children = await session.execute(
-            select(DataItem.UID, DataItem.parents)
-            .where(DataItem.parents.in_(frontier))
-            .with_for_update()
-        )
-        for child_uid, parent_uid in legacy_children:
-            edges.add((parent_uid, child_uid))
-            if child_uid not in items:
-                new_uids.add(child_uid)
-
-        if not new_uids:
-            break
-        child_items = (
-            await session.scalars(
-                select(DataItem).where(DataItem.UID.in_(new_uids)).with_for_update()
-            )
-        ).all()
-        items.update({item.UID: item for item in child_items})
-        missing_uids = new_uids - items.keys()
-        if missing_uids:
-            raise ValueError(f"Data-item tree contains missing children: {missing_uids}")
-        frontier = list(new_uids)
-
+    missing = {child for _, child in edges} - items.keys()
+    if missing:
+        raise ValueError(f"Data-item tree contains missing children: {missing}")
     return items, list(edges)
+
+
+async def _capture_source_snapshot(session: AsyncSession, migration: Migration) -> None:
+    """Persist the item and edge metadata belonging to this copy."""
+    items, edges = await _load_source_tree(session, migration.uid)
+    root = items.get(migration.uid)
+    if root is None or not root.uri:
+        raise ValueError("Source snapshot has no root URI")
+    if root.item_type == "file" and len(items) != 1:
+        raise ValueError("A file source cannot contain child data items")
+    seen_paths = set()
+    for item in items.values():
+        if any(
+            (
+                not item.uri or not item.uri.strip(),
+                item.storage_id != migration.source_storage_id,
+                item.item_type not in {"file", "container"},
+                item.item_state != ItemState.READY,
+                item.deleted,
+            )
+        ):
+            raise ValueError(f"Source snapshot contains an invalid item {item.UID}")
+        relative = _destination_uri(item.uri, root.uri, ".")
+        if relative in seen_paths:
+            raise ValueError(f"Source snapshot contains duplicate URI {item.uri!r}")
+        seen_paths.add(relative)
+        session.add(
+            MigrationSnapshotItem(
+                migration_id=migration.migration_id,
+                source_uid=item.UID,
+                uri=item.uri,
+                item_type=item.item_type,
+                storage_id=item.storage_id,
+            )
+        )
+    session.add_all(
+        MigrationSnapshotEdge(
+            migration_id=migration.migration_id, parent_uid=parent, child_uid=child
+        )
+        for parent, child in edges
+    )
+
+
+async def _validated_source_snapshot(
+    session: AsyncSession, migration: Migration
+) -> tuple[dict[uuid.UUID, DataItem], list[tuple[uuid.UUID, uuid.UUID]]]:
+    """Check that the current tree still matches the previously copied metadata."""
+    snapshot = (
+        await session.scalars(
+            select(MigrationSnapshotItem).where(
+                MigrationSnapshotItem.migration_id == migration.migration_id
+            )
+        )
+    ).all()
+    saved_edges = (
+        await session.scalars(
+            select(MigrationSnapshotEdge).where(
+                MigrationSnapshotEdge.migration_id == migration.migration_id
+            )
+        )
+    ).all()
+    if not snapshot:
+        raise ValueError("Migration has no source snapshot; reconciliation is required")
+    items, edges = await _load_source_tree(session, migration.uid)
+    saved = {row.source_uid: (row.uri, row.item_type, row.storage_id) for row in snapshot}
+    current = {uid: (item.uri, item.item_type, item.storage_id) for uid, item in items.items()}
+    if (
+        current != saved
+        or set(edges) != {(row.parent_uid, row.child_uid) for row in saved_edges}
+        or any(item.item_state != ItemState.READY or item.deleted for item in items.values())
+    ):
+        raise ValueError("Source data-item tree changed after the copy was started")
+    return items, edges
+
+
+def _verify_staging_tree(  # pylint: disable=too-many-branches
+    rclone: RcloneRPCClient,
+    destination_config: dict,
+    storage_root: str,
+    staging_uri: str,
+    source_items: dict[uuid.UUID, DataItem],
+    root_uid: uuid.UUID,
+) -> None:
+    """Check staged paths and types against the copied snapshot without reading payloads."""
+    root = source_items[root_uid]
+    fs = _rclone_backend(destination_config)
+    stage = _storage_remote_path(storage_root, staging_uri).lstrip("/")
+    rclone.rpc("config/create", **_copy_backend_config(destination_config))
+    if root.item_type == "file":
+        info = rclone.rpc("operations/stat", fs=fs, remote=stage)
+        item = info.get("item")
+        if not isinstance(item, dict) or item.get("IsDir") is not False:
+            raise ValueError("Staged file is missing or is not a file")
+        return
+    expected_files = set()
+    expected_dirs = {""}
+    for item in source_items.values():
+        relative = _destination_uri(item.uri, root.uri, ".")
+        relative = "" if relative == "." else relative
+        if item.item_type == "file":
+            expected_files.add(relative)
+        else:
+            expected_dirs.add(relative)
+        parent = posixpath.dirname(relative)
+        while parent and parent not in expected_dirs:
+            expected_dirs.add(parent)
+            parent = posixpath.dirname(parent)
+    found_files = set()
+    found_dirs = {""}
+    pending = [""]
+    stage_fs = f"{fs}{_storage_remote_path(storage_root, staging_uri)}"
+    while pending:
+        directory = pending.pop()
+        result = rclone.rpc(
+            "operations/list", fs=stage_fs, remote=directory, opt={"noModTime": True}
+        )
+        entries = result.get("list")
+        if not isinstance(entries, list):
+            raise ValueError("Rclone returned an invalid staging listing")
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ValueError("Rclone returned an invalid staging entry")
+            name, is_dir = entry.get("Name"), entry.get("IsDir")
+            if not isinstance(name, str) or name in {"", ".", ".."} or "/" in name:
+                raise ValueError("Rclone returned an unsafe staging entry")
+            if not isinstance(is_dir, bool):
+                raise ValueError("Rclone returned a staging entry without a type")
+            relative = posixpath.join(directory, name)
+            if is_dir:
+                if relative in found_dirs or relative not in expected_dirs:
+                    raise ValueError(f"Unexpected staged directory {relative!r}")
+                found_dirs.add(relative)
+                pending.append(relative)
+            else:
+                if relative in found_files or relative not in expected_files:
+                    raise ValueError(f"Unexpected staged file {relative!r}")
+                found_files.add(relative)
+    if found_files != expected_files or found_dirs != expected_dirs:
+        raise ValueError("Staged payload does not match the source snapshot")
+
+
+def _local_file_identity(config: dict, storage_root: str, uri: str) -> dict[str, int] | None:
+    """Return file identity only for an explicitly local absolute backend."""
+    backend_root = config.get("root_path", "/")
+    if config.get("type") != "local" or not isinstance(backend_root, str):
+        return None
+    if not posixpath.isabs(backend_root):
+        return None
+    path = posixpath.join(backend_root, _storage_remote_path(storage_root, uri).lstrip("/"))
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("Local publication proof requires a regular file")
+    return {
+        "device": info.st_dev,
+        "inode": info.st_ino,
+        "size": info.st_size,
+        "mtime_ns": info.st_mtime_ns,
+        "ctime_ns": info.st_ctime_ns,
+    }
 
 
 # pylint: disable=too-many-locals
@@ -383,9 +536,12 @@ async def _create_destination_tree(
     migration: Migration,
     source_item: DataItem,
     destination_storage: Storage,
+    source_items: dict[uuid.UUID, DataItem] | None = None,
+    edges: list[tuple[uuid.UUID, uuid.UUID]] | None = None,
 ) -> None:
     """Create destination data-item rows and child edges in the active transaction."""
-    source_items, edges = await _load_source_tree(session, source_item.UID)
+    if source_items is None or edges is None:
+        source_items, edges = await _validated_source_snapshot(session, migration)
     if not source_items:
         raise ValueError(f"Source data item {source_item.UID} no longer exists")
 
@@ -517,7 +673,26 @@ async def _cleanup_partial_destination(
     )
 
 
-async def _finish_migration(
+async def _resolve_failed_reservation(session: AsyncSession, migration: Migration) -> None:
+    """Mark a terminally failed migration's unused destination reservation deleted."""
+    if migration.destination_uid is None:
+        return
+    destination = await session.scalar(
+        select(DataItem).where(DataItem.UID == migration.destination_uid).with_for_update()
+    )
+    if destination is None:
+        return
+    if (
+        destination.storage_id != migration.destination_storage_id
+        or destination.item_state != ItemState.INITIALISED
+    ):
+        raise ValueError("Failed migration destination is not its unused reservation")
+    destination.item_state = ItemState.DELETED
+    destination.deleted = True
+    destination.UID_deletion = datetime.now()
+
+
+async def _finish_migration(  # pylint: disable=too-many-branches,too-many-statements
     session: AsyncSession,
     migration: Migration,
     rclone: Rclone,
@@ -534,9 +709,14 @@ async def _finish_migration(
     source_item = await _lock_source_item(session, migration)
     if success and source_item is None:
         status_json = dict(status_json)
-        status_json["success"] = False
-        status_json["error"] = "Source data item no longer exists"
+        status_json.update(
+            success=False,
+            reconciliation_required=True,
+            error="Source data item no longer exists after the copy",
+        )
         migration.job_status = status_json
+        migration.complete = False
+        migration.completion_date = None
         success = False
     if success and source_item is not None:
         destination_storage = await session.scalar(
@@ -554,15 +734,92 @@ async def _finish_migration(
             staging_path = worker_state.get("staging_path")
             if not isinstance(staging_path, str) or not staging_path:
                 raise ValueError("Migration staging path is missing")
-            await asyncio.to_thread(
-                _publish_staged,
-                rclone,
-                destination_config_row.config,
-                destination_storage.root_directory or "/",
-                migration.destination_path or source_item.uri or "",
-                staging_path,
-                source_item.item_type,
-            )
+            source_items, source_edges = await _validated_source_snapshot(session, migration)
+            destination_path = migration.destination_path or source_item.uri or ""
+            storage_root = destination_storage.root_directory or "/"
+            _storage_remote_path(storage_root, destination_path)
+            _storage_remote_path(storage_root, staging_path)
+            receipt = worker_state.get("publication_receipt")
+            if receipt is not None:
+                if (
+                    not isinstance(receipt, dict)
+                    or receipt.get("execution_id") != str(migration.execution_id)
+                    or receipt.get("destination_path") != destination_path
+                    or receipt.get("staging_path") != staging_path
+                    or source_item.item_type != "file"
+                ):
+                    raise ValueError("Migration publication receipt is invalid")
+                identity = await asyncio.to_thread(
+                    _local_file_identity,
+                    destination_config_row.config,
+                    storage_root,
+                    destination_path,
+                )
+                if identity is None or identity != receipt.get("identity"):
+                    raise ValueError("Published destination no longer matches its ownership proof")
+            else:
+                await asyncio.to_thread(
+                    _verify_staging_tree,
+                    rclone,
+                    destination_config_row.config,
+                    storage_root,
+                    staging_path,
+                    source_items,
+                    source_item.UID,
+                )
+                stage_identity = None
+                if source_item.item_type == "file":
+                    stage_identity = await asyncio.to_thread(
+                        _local_file_identity,
+                        destination_config_row.config,
+                        storage_root,
+                        staging_path,
+                    )
+                await asyncio.to_thread(
+                    _publish_staged,
+                    rclone,
+                    destination_config_row.config,
+                    storage_root,
+                    destination_path,
+                    staging_path,
+                    source_item.item_type,
+                )
+                if stage_identity is not None:
+                    final_identity = await asyncio.to_thread(
+                        _local_file_identity,
+                        destination_config_row.config,
+                        storage_root,
+                        destination_path,
+                    )
+                    if final_identity is None or any(
+                        stage_identity[field] != final_identity[field]
+                        for field in ("device", "inode", "size", "mtime_ns")
+                    ):
+                        raise ValueError("Published file does not match the staged file identity")
+                    try:
+                        await asyncio.to_thread(
+                            _local_file_identity,
+                            destination_config_row.config,
+                            storage_root,
+                            staging_path,
+                        )
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        raise ValueError("Staging file still exists after publication")
+                    receipt = {
+                        "execution_id": str(migration.execution_id),
+                        "destination_path": destination_path,
+                        "staging_path": staging_path,
+                        "identity": final_identity,
+                    }
+                    migration.job_status = {
+                        **status_json,
+                        "_dlm_worker": {**worker_state, "publication_receipt": receipt},
+                    }
+                    migration.complete = False
+                    migration.completion_date = None
+                    return
         except (OSError, RcloneException, RuntimeError, TypeError, ValueError) as exc:
             logger.exception(
                 "Publication of migration %s requires reconciliation", migration.migration_id
@@ -574,9 +831,25 @@ async def _finish_migration(
             migration.completion_date = None
             success = False
         if success:
-            await _create_destination_tree(session, migration, source_item, destination_storage)
+            await _create_destination_tree(
+                session, migration, source_item, destination_storage, source_items, source_edges
+            )
     else:
         await _cleanup_partial_destination(session, migration, rclone)
+        if not status_json.get("reconciliation_required"):
+            await _resolve_failed_reservation(session, migration)
+    if migration.complete:
+        await session.flush()
+        await session.execute(
+            delete(MigrationSnapshotEdge).where(
+                MigrationSnapshotEdge.migration_id == migration.migration_id
+            )
+        )
+        await session.execute(
+            delete(MigrationSnapshotItem).where(
+                MigrationSnapshotItem.migration_id == migration.migration_id
+            )
+        )
     await add_outbox_event(
         session=session,
         event_type="dlm.migration.update",
@@ -860,20 +1133,18 @@ async def _dispatch_migration(
                 return False
 
             if migration.job_id is not None and migration.host_id is None:
-                await _finish_migration(
-                    session,
-                    migration,
-                    rclone,
-                    {
-                        "finished": True,
-                        "success": False,
-                        "error": (
-                            "Legacy Rclone daemon job has no worker owner. Stop the old daemon, "
-                            "inspect its payload, and manually retry the migration."
-                        ),
-                    },
-                    None,
-                    success=False,
+                migration.job_status = {
+                    **(migration.job_status or {}),
+                    "reconciliation_required": True,
+                    "error": (
+                        "Legacy Rclone daemon job has no worker owner. Stop the old daemon, "
+                        "inspect its payload, and manually reconcile the migration."
+                    ),
+                }
+                await add_outbox_event(
+                    session=session,
+                    event_type="dlm.migration.update",
+                    payload=_migration_to_dict(migration),
                 )
                 return True
 
@@ -900,7 +1171,7 @@ async def _dispatch_migration(
     return True
 
 
-async def _dispatch_queued_migration(
+async def _dispatch_queued_migration(  # pylint: disable=too-many-branches,too-many-statements
     session: AsyncSession,
     migration: Migration,
     rclone: Rclone,
@@ -913,6 +1184,19 @@ async def _dispatch_queued_migration(
             select(DataItem).where(DataItem.UID == migration.uid).with_for_update()
         )
     if source_item is None:
+        worker_state = (migration.job_status or {}).get("_dlm_worker", {})
+        if isinstance(worker_state, dict) and worker_state.get("staging_path"):
+            migration.job_status = {
+                **(migration.job_status or {}),
+                "reconciliation_required": True,
+                "error": "Source data item is missing after staging was prepared",
+            }
+            await add_outbox_event(
+                session=session,
+                event_type="dlm.migration.update",
+                payload=_migration_to_dict(migration),
+            )
+            return None
         await _finish_migration(
             session,
             migration,
@@ -961,6 +1245,16 @@ async def _dispatch_queued_migration(
     source_config_data = source_config_row.config
     destination_config_data = destination_config_row.config
     destination_path = migration.destination_path or source_item.uri or ""
+    if not source_item.uri or not source_item.uri.strip():
+        await _finish_migration(
+            session,
+            migration,
+            rclone,
+            {"finished": True, "success": False, "error": "Source URI is missing"},
+            None,
+            success=False,
+        )
+        return None
     if not destination_path or migration.destination_uid is None:
         await _finish_migration(
             session,
@@ -980,6 +1274,23 @@ async def _dispatch_queued_migration(
         destination_path, migration.destination_uid
     )
     try:
+        _storage_remote_path(destination_storage_row.root_directory or "/", destination_path)
+        _storage_remote_path(destination_storage_row.root_directory or "/", stage_path)
+        if worker_state.get("staging_path") and not worker_state.get("snapshot_ready"):
+            migration.job_status = {
+                **(migration.job_status or {}),
+                "reconciliation_required": True,
+                "error": "Persisted staging path has no source snapshot",
+            }
+            await add_outbox_event(
+                session=session,
+                event_type="dlm.migration.update",
+                payload=_migration_to_dict(migration),
+            )
+            return None
+        if not worker_state.get("snapshot_ready"):
+            await _capture_source_snapshot(session, migration)
+            worker_state["snapshot_ready"] = True
         await asyncio.to_thread(
             rclone.rpc,
             "config/create",

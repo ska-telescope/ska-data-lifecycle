@@ -11,6 +11,8 @@ from .models import (
     LocationFacility,
     LocationType,
     Migration,
+    MigrationSnapshotEdge,
+    MigrationSnapshotItem,
     MimeType,
     Outbox,
     PhaseChange,
@@ -54,4 +56,6 @@ __all__ = [
     "Outbox",
     "PhaseChange",
     "Migration",
+    "MigrationSnapshotItem",
+    "MigrationSnapshotEdge",
 ]

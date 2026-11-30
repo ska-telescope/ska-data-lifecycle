@@ -93,18 +93,27 @@ async def test_publication_error_requires_reconciliation(monkeypatch):
     config = SimpleNamespace(config={"name": "remote", "type": "sftp", "parameters": {}})
     events = []
 
-    class Session:  # pylint: disable=too-few-public-methods
+    class Session:
         """Return the destination storage."""
 
         async def scalar(self, _statement):
             """Return the destination storage."""
             return storage
 
+        async def flush(self):
+            """Flush the completed migration."""
+
+        async def execute(self, _statement):
+            """Accept completed snapshot cleanup."""
+
     async def lock_source(*_args):
         return source
 
     async def load_destination_config(*_args):
         return config
+
+    async def validate_snapshot(*_args):
+        return {source.UID: source}, []
 
     async def add_event(**kwargs):
         events.append(kwargs)
@@ -114,6 +123,8 @@ async def test_publication_error_requires_reconciliation(monkeypatch):
 
     monkeypatch.setattr(rclone_worker, "_lock_source_item", lock_source)
     monkeypatch.setattr(rclone_worker, "_load_destination_config", load_destination_config)
+    monkeypatch.setattr(rclone_worker, "_validated_source_snapshot", validate_snapshot)
+    monkeypatch.setattr(rclone_worker, "_verify_staging_tree", lambda *_args: None)
     monkeypatch.setattr(rclone_worker, "_publish_staged", fail_publication)
     monkeypatch.setattr(rclone_worker, "add_outbox_event", add_event)
     monkeypatch.setattr(rclone_worker, "_migration_to_dict", lambda item: dict(item.job_status))
@@ -138,8 +149,8 @@ async def test_publication_error_requires_reconciliation(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_successful_copy_publishes_without_tree_verification(monkeypatch):
-    """A successful copy is published without verifying a source tree snapshot."""
+async def test_successful_copy_publishes_verified_snapshot(monkeypatch):
+    """A successful copy publishes and finalizes its verified snapshot."""
     source = DataItem(UID=uuid.uuid4(), uri="/source", item_type="container")
     migration = SimpleNamespace(
         migration_id=1,
@@ -154,18 +165,27 @@ async def test_successful_copy_publishes_without_tree_verification(monkeypatch):
     config = SimpleNamespace(config={"name": "remote", "type": "sftp", "parameters": {}})
     created = []
 
-    class Session:  # pylint: disable=too-few-public-methods
+    class Session:
         """Return the destination storage."""
 
         async def scalar(self, _statement):
             """Return the destination storage."""
             return storage
 
+        async def flush(self):
+            """Flush the completed migration."""
+
+        async def execute(self, _statement):
+            """Accept completed snapshot cleanup."""
+
     async def lock_source(*_args):
         return source
 
     async def load_destination_config(*_args):
         return config
+
+    async def validate_snapshot(*_args):
+        return {source.UID: source}, []
 
     async def create_tree(*_args):
         created.append(True)
@@ -175,6 +195,8 @@ async def test_successful_copy_publishes_without_tree_verification(monkeypatch):
 
     monkeypatch.setattr(rclone_worker, "_lock_source_item", lock_source)
     monkeypatch.setattr(rclone_worker, "_load_destination_config", load_destination_config)
+    monkeypatch.setattr(rclone_worker, "_validated_source_snapshot", validate_snapshot)
+    monkeypatch.setattr(rclone_worker, "_verify_staging_tree", lambda *_args: None)
     monkeypatch.setattr(rclone_worker, "_publish_staged", lambda *_args: None)
     monkeypatch.setattr(rclone_worker, "_create_destination_tree", create_tree)
     monkeypatch.setattr(rclone_worker, "add_outbox_event", add_event)
@@ -194,6 +216,90 @@ async def test_successful_copy_publishes_without_tree_verification(monkeypatch):
     assert created == [True]
     assert migration.complete is True
     assert migration.job_status["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_missing_source_after_copy_keeps_reservation_for_reconciliation(monkeypatch):
+    """A missing source after successful copying is not a terminal copy failure."""
+    migration = SimpleNamespace(
+        migration_id=1,
+        destination_uid=uuid.uuid4(),
+        destination_path="/destination",
+        job_status=None,
+        complete=False,
+        completion_date=None,
+    )
+
+    async def missing_source(*_args):
+        return None
+
+    async def ignore(*_args, **_kwargs):
+        pass
+
+    monkeypatch.setattr(rclone_worker, "_lock_source_item", missing_source)
+    monkeypatch.setattr(rclone_worker, "_cleanup_partial_destination", ignore)
+    monkeypatch.setattr(rclone_worker, "add_outbox_event", ignore)
+    monkeypatch.setattr(rclone_worker, "_migration_to_dict", lambda item: dict(item.job_status))
+    await rclone_worker._finish_migration(
+        None, migration, None, {"finished": True, "success": True}, None, success=True
+    )
+    assert migration.complete is False
+    assert migration.job_status["reconciliation_required"] is True
+    assert migration.destination_uid is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source_uri", "destination_path", "staging_path"),
+    [
+        ("", "/destination", None),
+        ("/source", "../outside", None),
+        ("/source", "/destination", "../../outside"),
+    ],
+)
+async def test_persisted_invalid_paths_never_start_copy(
+    monkeypatch, source_uri, destination_path, staging_path
+):
+    """Persisted invalid paths or missing sources are rejected before any Rclone call."""
+    source_uid = uuid.uuid4()
+    migration = SimpleNamespace(
+        migration_id=1,
+        uid=source_uid,
+        destination_uid=uuid.uuid4(),
+        destination_path=destination_path,
+        job_status={"_dlm_worker": {"staging_path": staging_path}} if staging_path else None,
+    )
+    source = DataItem(UID=source_uid, uri=source_uri, item_type="file")
+    finished = []
+
+    class Session:  # pylint: disable=too-few-public-methods
+        """Return the persisted source."""
+
+        async def scalar(self, _statement):
+            """Load the source item."""
+            return source
+
+    async def load_context(*_args):
+        config = SimpleNamespace(config={"name": "remote", "type": "sftp"})
+        return (
+            SimpleNamespace(root_directory="/"),
+            config,
+            SimpleNamespace(root_directory="/root"),
+            config,
+        )
+
+    async def finish(_session, _migration, _rclone, status, _stats, *, success):
+        finished.append((status, success))
+
+    monkeypatch.setattr(rclone_worker, "_load_copy_context", load_context)
+    monkeypatch.setattr(rclone_worker, "_finish_migration", finish)
+    rclone = type("Rclone", (), {"rpc": lambda *_args, **_kwargs: pytest.fail("unexpected RPC")})()
+    assert (
+        await rclone_worker._dispatch_queued_migration(Session(), migration, rclone, "worker")
+        is None
+    )
+    assert len(finished) == 1
+    assert finished[0][1] is False
 
 
 @pytest.mark.asyncio
@@ -262,6 +368,10 @@ async def test_uncertain_submission_keeps_claim_without_failing_job(monkeypatch)
     def fail_submission(*_args):
         raise RuntimeError("response lost")
 
+    async def capture_snapshot(*_args):
+        pass
+
+    monkeypatch.setattr(rclone_worker, "_capture_source_snapshot", capture_snapshot)
     monkeypatch.setattr(rclone_worker, "_execute_rclone_copy", fail_submission)
     assert await _dispatch_migration(Session, 1, FakeRclone(), "worker-1")
     assert migration.complete is False
@@ -356,6 +466,10 @@ async def test_copy_submission_waits_for_claim_commit(  # noqa: C901
         events.append("submit")
         return 42, "copy command"
 
+    async def capture_snapshot(*_args):
+        pass
+
+    monkeypatch.setattr(rclone_worker, "_capture_source_snapshot", capture_snapshot)
     monkeypatch.setattr(rclone_worker, "_execute_rclone_copy", submit)
     if fail_claim_commit:
         with pytest.raises(RuntimeError, match="claim commit failed"):
