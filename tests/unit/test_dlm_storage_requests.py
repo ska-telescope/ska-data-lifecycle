@@ -1,6 +1,9 @@
 # pylint: disable=C0116
 """Storage requests tests."""
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
 import pytest
 
 from ska_dlm.dlm_storage import dlm_storage_requests as ds
@@ -59,6 +62,7 @@ def _configure_backend(monkeypatch, config=None):
         "root_path": "/",
         "parameters": {"remote": "/"},
     }
+    monkeypatch.setattr(ds, "_rclone", None)
     monkeypatch.setattr(ds, "get_storage_config", lambda: [backend_config])
     monkeypatch.setattr(ds, "rclone_config_for_process", lambda value: value)
     return backend_config
@@ -81,7 +85,7 @@ def test_rclone_access_loads_config_from_database(monkeypatch):
             {"fs": "myvolume:/", "remote": "", "s3-no-check-bucket": True},
         ),
     ]
-    assert rclone.closed
+    assert not rclone.closed
 
 
 def test_rclone_access_failure_logs_warning(monkeypatch, caplog):
@@ -96,7 +100,7 @@ def test_rclone_access_failure_logs_warning(monkeypatch, caplog):
     assert result is False
     assert item is None
     assert any("Rclone cannot access" in rec.message for rec in caplog.records)
-    assert rclone.closed
+    assert not rclone.closed
 
 
 def test_rclone_about_uses_database_config(monkeypatch):
@@ -112,7 +116,150 @@ def test_rclone_about_uses_database_config(monkeypatch):
         ("config/create", config),
         ("operations/about", {"fs": "myvolume:/"}),
     ]
-    assert rclone.closed
+    assert not rclone.closed
+
+
+def test_rclone_reuses_binding_with_updated_config_after_rpc_error(monkeypatch):
+    """The same binding survives RPC errors and receives the latest DB configuration."""
+    config = _configure_backend(monkeypatch)
+    rclone = _FakeRclone(error="operations/stat")
+    constructions = []
+    monkeypatch.setattr(ds, "Rclone", lambda: constructions.append(True) or rclone)
+
+    assert ds.rclone_access("myvolume:/") == (False, None)
+    new_config = {**config, "parameters": {"remote": "/new"}}
+    monkeypatch.setattr(ds, "get_storage_config", lambda: [new_config])
+    assert ds.rclone_about("myvolume:/") == {}
+
+    assert len(constructions) == 1
+    assert rclone.calls == [
+        ("config/create", config),
+        ("operations/stat", {"fs": "myvolume:/", "remote": "", "s3-no-check-bucket": True}),
+        ("config/create", new_config),
+        ("operations/about", {"fs": "myvolume:/"}),
+    ]
+    assert not rclone.closed
+
+
+def test_rclone_retries_failed_initialization(monkeypatch):
+    """A failed constructor does not leave a cached, unusable binding."""
+    _configure_backend(monkeypatch)
+    rclone = _FakeRclone({"operations/about": {"total": 100}})
+    constructions = []
+
+    def create_rclone():
+        constructions.append(True)
+        if len(constructions) == 1:
+            raise OSError("library unavailable")
+        return rclone
+
+    monkeypatch.setattr(ds, "Rclone", create_rclone)
+
+    with pytest.raises(OSError, match="library unavailable"):
+        ds.rclone_about("myvolume:/")
+    assert ds.rclone_about("myvolume:/") == {"total": 100}
+    assert len(constructions) == 2
+
+
+def test_rclone_reuses_binding_after_configuration_error(monkeypatch):
+    """A failed remote configuration does not reinitialize the library."""
+    _configure_backend(monkeypatch)
+    rclone = _FakeRclone(error="config/create")
+    constructions = []
+    monkeypatch.setattr(ds, "Rclone", lambda: constructions.append(True) or rclone)
+
+    assert ds.rclone_about("myvolume:/") == {"total": -1}
+    rclone.error = None
+    assert ds.rclone_about("myvolume:/") == {}
+    assert len(constructions) == 1
+    assert not rclone.closed
+
+
+def test_rclone_initializes_once_for_concurrent_first_requests(monkeypatch):
+    """Only one request may construct the shared binding."""
+    config = _configure_backend(monkeypatch)
+    constructor_entered = Event()
+    release_constructor = Event()
+    second_config_lookup = Event()
+    constructions = []
+    rclone = _FakeRclone()
+
+    def get_config():
+        if constructor_entered.is_set():
+            second_config_lookup.set()
+        return [config]
+
+    def create_rclone():
+        constructions.append(True)
+        constructor_entered.set()
+        assert release_constructor.wait(5)
+        return rclone
+
+    monkeypatch.setattr(ds, "get_storage_config", get_config)
+    monkeypatch.setattr(ds, "Rclone", create_rclone)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(ds.rclone_about, "myvolume:/")
+        try:
+            assert constructor_entered.wait(5)
+            second = executor.submit(ds.rclone_about, "myvolume:/")
+            assert second_config_lookup.wait(5)
+        finally:
+            release_constructor.set()
+        assert first.result(timeout=5) == {}
+        assert second.result(timeout=5) == {}
+
+    assert len(constructions) == 1
+
+
+def test_rclone_serializes_concurrent_configuration_and_rpc(monkeypatch):
+    """Concurrent requests share one binding and do not interleave RPC pairs."""
+    config = _configure_backend(monkeypatch)
+    first_config_entered = Event()
+    release_first = Event()
+    second_config_lookup = Event()
+    second_config_entered = Event()
+    calls = []
+    constructions = []
+
+    def get_config():
+        if first_config_entered.is_set():
+            second_config_lookup.set()
+        return [config]
+
+    class BlockingRclone(_FakeRclone):
+        """Block the first configuration call while another request starts."""
+
+        def rpc(self, method, **parameters):
+            calls.append(method)
+            if method == "config/create":
+                if not first_config_entered.is_set():
+                    first_config_entered.set()
+                    assert release_first.wait(5)
+                else:
+                    second_config_entered.set()
+            return super().rpc(method, **parameters)
+
+    monkeypatch.setattr(ds, "get_storage_config", get_config)
+    monkeypatch.setattr(ds, "Rclone", lambda: constructions.append(True) or BlockingRclone())
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(ds.rclone_about, "myvolume:/")
+        try:
+            assert first_config_entered.wait(5)
+            second = executor.submit(ds.rclone_about, "myvolume:/")
+            assert second_config_lookup.wait(5)
+            assert not second_config_entered.wait(0.1)
+        finally:
+            release_first.set()
+        assert first.result(timeout=5) == {}
+        assert second.result(timeout=5) == {}
+
+    assert len(constructions) == 1
+    assert calls == [
+        "config/create",
+        "operations/about",
+        "config/create",
+        "operations/about",
+    ]
 
 
 @pytest.mark.parametrize(

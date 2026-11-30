@@ -39,6 +39,7 @@ from ..exceptions import (
 
 logger = logging.getLogger(__name__)
 _rclone_lock = Lock()
+_rclone: Rclone | None = None
 
 
 @asynccontextmanager
@@ -584,14 +585,13 @@ def _rclone_config_for_volume(volume: str) -> dict:
 
 def _rclone_rpc(volume: str, method: str, **parameters) -> dict:
     """Load the backend from the database and invoke one embedded Rclone operation."""
+    global _rclone  # pylint: disable=global-statement
     config = _rclone_config_for_volume(volume)
     with _rclone_lock:
-        rclone = Rclone()
-        try:
-            rclone.rpc("config/create", **config)
-            return rclone.rpc(method, **parameters)
-        finally:
-            rclone.close()
+        if _rclone is None:
+            _rclone = Rclone()
+        _rclone.rpc("config/create", **config)
+        return _rclone.rpc(method, **parameters)
 
 
 @rest.get("/storage/rclone_access", response_model=tuple[bool, dict | None])
