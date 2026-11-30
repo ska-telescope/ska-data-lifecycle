@@ -13,6 +13,7 @@ from ska_dlm.dlm_migration import rclone_worker
 
 
 @pytest.mark.asyncio
+# pylint: disable-next=too-many-locals
 async def test_remote_retry_reuses_staging_path(monkeypatch):
     """A remote migration retries against its stable staging key."""
     source_uid = uuid.uuid4()
@@ -48,7 +49,6 @@ async def test_remote_retry_reuses_staging_path(monkeypatch):
         return rows
 
     monkeypatch.setattr(rclone_worker, "_load_copy_context", load_context)
-    monkeypatch.setattr(rclone_worker, "_content_fingerprint", lambda *_args, **_kwargs: "same")
     worker_state = {
         "staging_path": "/destination/file.staging",
         "source_fingerprint": "same",
@@ -68,6 +68,25 @@ async def test_remote_retry_reuses_staging_path(monkeypatch):
     assert migration.job_status["reconciliation_required"] is True
     assert migration.job_status["_dlm_worker"]["retry_count"] == 4
     assert migration.job_status["_dlm_worker"]["staging_path"] == worker_state["staging_path"]
+
+    class CaptureRclone:  # pylint: disable=too-few-public-methods
+        """Capture the retry's actual backend and copy options."""
+
+        def __init__(self):
+            self.calls = []
+
+        def rpc(self, method, **parameters):
+            """Record each RPC and return a copy job."""
+            self.calls.append((method, parameters))
+            return {"jobid": 42} if method == "operations/copyfile" else {}
+
+    rclone = CaptureRclone()
+    rclone_worker._execute_rclone_copy(rclone, *copy_arguments)
+    assert rclone.calls[1][1]["parameters"] == {
+        "leave_parts_on_error": True,
+        "no_check_bucket": True,
+    }
+    assert rclone.calls[2][0] == "operations/copyfile"
 
 
 @pytest.mark.asyncio

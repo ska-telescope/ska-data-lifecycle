@@ -413,18 +413,15 @@ async def _copy_data_item(  # noqa: C901
         if username is None:
             raise ValueError("Username not found in profile")
 
-    # Source DataItems must be not deleted, not archived, and in READY state
-    source_filter = (
-        source_filter.where(DataItem.deleted.is_(False))
-        .where(DataItem.archived.is_(False))
-        .where(DataItem.item_state.is_(ItemState.READY))
-    )
-
     transaction = session.begin_nested() if session.in_transaction() else session.begin()
     async with transaction:
         source_item = await session.scalar(
             select(DataItem)
-            .where(source_filter)
+            .where(
+                source_filter,
+                DataItem.deleted.is_(False),
+                DataItem.item_state == ItemState.READY,
+            )
             .order_by(DataItem.UID_creation, DataItem.UID)
             .limit(1)
             .with_for_update()

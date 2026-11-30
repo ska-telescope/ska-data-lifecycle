@@ -1,5 +1,7 @@
 """Tests for Rclone migration-worker helpers."""
 
+# pylint: disable=too-many-lines
+
 import os
 import time
 import uuid
@@ -8,6 +10,7 @@ from unittest import mock
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from ska_dlm import embedded_rclone
@@ -22,10 +25,10 @@ from ska_dlm.dlm_migration.rclone_worker import (
     _item_copy_values,
     _migration_stage_path,
     _poll_rclone_job,
+    _publish_staged,
     _recover_owned_migrations,
     _remote_retry_enabled,
     _storage_remote_path,
-    _verify_and_publish,
 )
 from ska_dlm.exceptions import UnmetPreconditionForOperation
 
@@ -142,9 +145,8 @@ def test_remote_retry_supports_s3_and_sftp(source, destination, expected):
 
 @pytest.mark.parametrize("backend", ["s3", "sftp", "alias"])
 @pytest.mark.parametrize("item_type", ["file", "container"])
-def test_publication_moves_verified_data_when_destination_absent(monkeypatch, backend, item_type):
+def test_publication_moves_staged_data_when_destination_absent(backend, item_type):
     """Best-effort publication uses the appropriate move for files and containers."""
-    source_config = {"name": "source", "type": "alias", "parameters": {}}
     destination_config = {"name": "destination", "type": backend, "parameters": {}}
     rclone = mock.Mock()
     rclone.rpc.side_effect = lambda method, **kwargs: (
@@ -152,19 +154,13 @@ def test_publication_moves_verified_data_when_destination_absent(monkeypatch, ba
         if method == "operations/stat"
         else {}
     )
-    fingerprint = mock.Mock(return_value="snapshot")
-    monkeypatch.setattr(rclone_worker, "_content_fingerprint", fingerprint)
-    _verify_and_publish(
+    _publish_staged(
         rclone,
-        source_config,
         destination_config,
-        "/",
-        "/source/file",
         "/",
         "/destination/file",
         "/destination/file.staging",
         item_type,
-        "snapshot",
     )
     methods = [call.args[0] for call in rclone.rpc.call_args_list]
     assert methods.count("sync/move" if item_type == "container" else "operations/movefile") == 1
@@ -174,15 +170,15 @@ def test_publication_moves_verified_data_when_destination_absent(monkeypatch, ba
         if call.args[0] == "operations/stat"
     ]
     assert stat_remotes == ["destination/file.staging", "destination/file"]
-    assert fingerprint.call_count == 3
+    assert "operations/hashsum" not in methods
 
 
 @pytest.mark.parametrize(
     "case",
-    ["existing", "missing_stage", "invalid_destination", "source_changed", "stage_changed"],
+    ["existing", "missing_stage", "invalid_destination"],
 )
-def test_publication_refuses_unsafe_preconditions(monkeypatch, case):
-    """Existing destinations, missing stages and changed data are not moved."""
+def test_publication_refuses_unsafe_preconditions(case):
+    """Existing destinations and missing stages are not moved."""
     rclone = mock.Mock()
     rclone.rpc.side_effect = lambda method, **kwargs: (
         {}
@@ -201,51 +197,16 @@ def test_publication_refuses_unsafe_preconditions(monkeypatch, case):
         if method == "operations/stat"
         else {}
     )
-    fingerprints = ["changed" if case == "source_changed" else "snapshot"]
-    fingerprints.append("changed" if case == "stage_changed" else "snapshot")
-    monkeypatch.setattr(rclone_worker, "_content_fingerprint", mock.Mock(side_effect=fingerprints))
     with pytest.raises(ValueError):
-        _verify_and_publish(
+        _publish_staged(
             rclone,
-            {"name": "source", "type": "sftp"},
             {"name": "destination", "type": "s3"},
             "/",
-            "/source/file",
-            "/",
             "/destination/file",
             "/destination/file.staging",
             "file",
-            "snapshot",
         )
     assert not any(call.args[0] == "operations/movefile" for call in rclone.rpc.call_args_list)
-
-
-def test_publication_reports_changed_published_content(monkeypatch):
-    """An unexpected post-move fingerprint must require reconciliation."""
-    rclone = mock.Mock()
-    rclone.rpc.side_effect = lambda method, **kwargs: (
-        {"item": {"Name": "stage"} if kwargs["remote"].endswith("staging") else None}
-        if method == "operations/stat"
-        else {}
-    )
-    monkeypatch.setattr(
-        rclone_worker,
-        "_content_fingerprint",
-        mock.Mock(side_effect=["snapshot", "snapshot", "changed"]),
-    )
-    with pytest.raises(ValueError, match="Published content"):
-        _verify_and_publish(
-            rclone,
-            {"name": "source", "type": "alias"},
-            {"name": "destination", "type": "sftp"},
-            "/",
-            "/source/file",
-            "/",
-            "/destination/file",
-            "/destination/file.staging",
-            "file",
-            "snapshot",
-        )
 
 
 # pylint: disable=protected-access
@@ -271,12 +232,11 @@ def test_real_rclone_stages_and_publishes_file(tmp_path):
         "parameters": {"remote": str(destination_root)},
     }
     rclone = embedded_rclone.Rclone(library_path)
+    original_config_path = rclone.rpc("config/paths")["config"]
     try:
+        rclone.rpc("config/setpath", path=str(tmp_path / "rclone.conf"))
         rclone.rpc("config/create", **source_config)
         rclone.rpc("config/create", **destination_config)
-        fingerprint = rclone_worker._content_fingerprint(
-            rclone, f"{source_config['name']}:/data.bin", is_container=False
-        )
         execution_id = str(uuid.uuid4())
         job_id, _ = _execute_rclone_copy(
             rclone,
@@ -301,21 +261,106 @@ def test_real_rclone_stages_and_publishes_file(tmp_path):
                 pytest.fail("Rclone staging copy did not finish")
             time.sleep(0.05)
 
-        _verify_and_publish(
+        _publish_staged(
             rclone,
-            source_config,
             destination_config,
-            "/",
-            "/data.bin",
             "/",
             "/data.bin",
             "/.data.bin.staging",
             "file",
-            fingerprint,
         )
         assert (destination_root / "data.bin").read_bytes() == source_file.read_bytes()
         assert not (destination_root / ".data.bin.staging").exists()
     finally:
+        rclone.rpc("config/setpath", path=original_config_path)
+        rclone.close()
+
+
+def test_real_rclone_container_retry_replaces_same_metadata_file(tmp_path):
+    """The RC job option forces a staged retry to replace an apparently unchanged file."""
+    library_path = os.getenv("DLM_RCLONE_LIBRARY_PATH", "/usr/local/lib/librclone.so")
+    if not os.path.isfile(library_path):
+        pytest.skip("librclone is not installed")
+    source_root = tmp_path / "source"
+    destination_root = tmp_path / "destination"
+    (source_root / "container").mkdir(parents=True)
+    (destination_root / "stage").mkdir(parents=True)
+    source = source_root / "container" / "data"
+    staged = destination_root / "stage" / "data"
+    source.write_text("new content", encoding="utf-8")
+    staged.write_text("old content", encoding="utf-8")
+    os.utime(staged, ns=(source.stat().st_atime_ns, source.stat().st_mtime_ns))
+    name = uuid.uuid4().hex
+    source_config = {
+        "name": f"source-{name}",
+        "type": "alias",
+        "parameters": {"remote": str(source_root)},
+    }
+    destination_config = {
+        "name": f"destination-{name}",
+        "type": "alias",
+        "parameters": {"remote": str(destination_root)},
+    }
+    rclone = embedded_rclone.Rclone(library_path)
+    original_config_path = rclone.rpc("config/paths")["config"]
+    try:
+        rclone.rpc("config/setpath", path=str(tmp_path / "rclone.conf"))
+        rclone.rpc("config/create", **source_config)
+        rclone.rpc("config/create", **destination_config)
+        rclone.rpc(
+            "sync/copy",
+            srcFs=f"{source_config['name']}:/container",
+            dstFs=f"{destination_config['name']}:/stage",
+        )
+        assert staged.read_text(encoding="utf-8") == "old content"
+        execution_id = str(uuid.uuid4())
+        job_id, _ = _execute_rclone_copy(
+            rclone,
+            source_config,
+            destination_config,
+            f"{source_config['name']}:/",
+            "/container",
+            "/",
+            f"{destination_config['name']}:/",
+            "/stage",
+            "/",
+            "container",
+            execution_id,
+        )
+        deadline = time.monotonic() + 30
+        while True:
+            status, _ = _poll_rclone_job(rclone, job_id, execution_id)
+            if status["finished"]:
+                assert status["success"] is True
+                break
+            if time.monotonic() >= deadline:
+                pytest.fail("Rclone container retry did not finish")
+            time.sleep(0.05)
+        assert staged.read_text(encoding="utf-8") == "new content"
+    finally:
+        rclone.rpc("config/setpath", path=original_config_path)
+        rclone.close()
+
+
+def test_real_rclone_accepts_s3_backend_copy_option(tmp_path):
+    """Rclone stores the bucket option as S3 backend configuration."""
+    library_path = os.getenv("DLM_RCLONE_LIBRARY_PATH", "/usr/local/lib/librclone.so")
+    if not os.path.isfile(library_path):
+        pytest.skip("librclone is not installed")
+    config = {
+        "name": f"s3-{uuid.uuid4().hex}",
+        "type": "s3",
+        "parameters": {"provider": "Other"},
+    }
+    rclone = embedded_rclone.Rclone(library_path)
+    original_config_path = rclone.rpc("config/paths")["config"]
+    try:
+        rclone.rpc("config/setpath", path=str(tmp_path / "rclone.conf"))
+        rclone.rpc("config/create", **rclone_worker._copy_backend_config(config))
+        registered = rclone.rpc("config/get", name=config["name"])
+        assert registered["no_check_bucket"] == "true"
+    finally:
+        rclone.rpc("config/setpath", path=original_config_path)
         rclone.close()
 
 
@@ -331,6 +376,8 @@ def test_item_copy_values_rewrites_tree_links():
         parents=source_parent_uid,
         children=uuid.uuid4(),
         item_state=ItemState.READY,
+        item_checksum="existing-checksum",
+        checksum_method="md5",
     )
 
     values = _item_copy_values(
@@ -352,6 +399,8 @@ def test_item_copy_values_rewrites_tree_links():
     assert values["parents"] == destination_parent_uid
     assert values["children"] is None
     assert values["uri"] == "/destination/item"
+    assert values["item_checksum"] == "existing-checksum"
+    assert values["checksum_method"] == "md5"
 
 
 def test_copy_request_builds_file_rpc():
@@ -372,7 +421,6 @@ def test_copy_request_builds_file_rpc():
         "srcRemote": "/source/file",
         "dstFs": "destination:/",
         "dstRemote": "/destination/file",
-        "s3-no-check-bucket": True,
     }
 
 
@@ -392,8 +440,7 @@ def test_copy_request_builds_container_rpc():
     assert parameters == {
         "srcFs": "source:////source/container",
         "dstFs": "destination://destination/container",
-        "no-check-dest": True,
-        "s3-no-check-bucket": True,
+        "_config": {"NoCheckDest": True},
     }
 
 
@@ -447,6 +494,90 @@ def test_execute_rclone_copy_creates_remotes_and_submits_embedded_async_job():
     assert rclone.calls[2][1]["_async"] is True
     assert job_id == 42
     assert command.startswith("operations/copyfile")
+
+
+@pytest.mark.parametrize("item_type", ["file", "container"])
+def test_execute_copy_configures_s3_on_both_endpoints_without_mutating_config(item_type):
+    """S3 bucket options belong to backend parameters, not top-level RPC arguments."""
+    rclone = mock.Mock()
+    rclone.rpc.side_effect = lambda method, **_params: (
+        {"jobid": 42} if method in {"operations/copyfile", "sync/copy"} else {}
+    )
+    source = {"name": "source", "type": "s3", "parameters": {"no_check_bucket": False}}
+    destination = {"name": "destination", "type": "s3", "parameters": {"provider": "Other"}}
+
+    _, command = _execute_rclone_copy(
+        rclone,
+        source,
+        destination,
+        "source:/",
+        "/src",
+        "/",
+        "destination:/",
+        "/dst",
+        "/",
+        item_type,
+        "execution",
+    )
+
+    calls = rclone.rpc.call_args_list
+    assert calls[0].kwargs["parameters"] == {"no_check_bucket": True}
+    assert calls[1].kwargs["parameters"] == {"provider": "Other", "no_check_bucket": True}
+    assert source["parameters"] == {"no_check_bucket": False}
+    assert destination["parameters"] == {"provider": "Other"}
+    assert "s3-no-check-bucket" not in calls[2].kwargs
+    assert "provider" not in command
+
+
+@pytest.mark.asyncio
+async def test_destination_tree_preserves_existing_file_checksums(monkeypatch):
+    """Both root and child metadata retain their pre-existing checksums."""
+    root_uid, child_uid = uuid.uuid4(), uuid.uuid4()
+    root = DataItem(
+        UID=root_uid,
+        uri="/source",
+        item_type="container",
+        item_checksum="root",
+        checksum_method="md5",
+    )
+    child = DataItem(
+        UID=child_uid,
+        uri="/source/file",
+        item_type="file",
+        item_checksum="child",
+        checksum_method="sha256",
+    )
+    migration = SimpleNamespace(destination_uid=uuid.uuid4(), destination_path="/destination")
+    storage = SimpleNamespace(storage_id=uuid.uuid4(), storage_phase=PhaseType.SOLID)
+    added = []
+
+    class Session:
+        """Capture created data items and relationships."""
+
+        async def scalar(self, _statement):
+            """Return no existing destination."""
+            return None
+
+        def add(self, item):
+            """Capture a created item."""
+            added.append(item)
+
+        async def flush(self):
+            """Accept pending items."""
+
+        async def execute(self, _statement):
+            """Accept the relationship insert."""
+
+    async def load_tree(_session, _uid):
+        return {root_uid: root, child_uid: child}, [(root_uid, child_uid)]
+
+    monkeypatch.setattr(rclone_worker, "_load_source_tree", load_tree)
+    await rclone_worker._create_destination_tree(Session(), migration, root, storage)
+
+    assert {(item.uri, item.item_checksum, item.checksum_method) for item in added} == {
+        ("/destination", "root", "md5"),
+        ("/destination/file", "child", "sha256"),
+    }
 
 
 @pytest.mark.parametrize(
@@ -536,6 +667,25 @@ async def test_copy_does_not_change_source_item_state():
     )
 
     assert source_item.item_state == ItemState.READY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selector", ["uid", "oid", "item_name"])
+async def test_copy_filters_source_by_identifier_and_ready_state(selector):
+    """Source selection requires the requested identifier, READY state and not-deleted flag."""
+    identifier = "source-item" if selector == "item_name" else str(uuid.uuid4())
+    session = _MigrationSession(None)
+    with pytest.raises(UnmetPreconditionForOperation, match="No READY data item"):
+        await dlm_migration_requests._copy_data_item(
+            session, destination_id=str(uuid.uuid4()), **{selector: identifier}
+        )
+
+    query = session.statements[0].compile(dialect=postgresql.dialect())
+    sql = str(query)
+    assert f"dlm.data_item.{selector} = %({selector}_1)" in sql
+    assert "dlm.data_item.deleted IS false" in sql
+    assert "dlm.data_item.item_state = %(item_state_1)" in sql
+    assert query.params["item_state_1"] == ItemState.READY
 
 
 @pytest.mark.parametrize(

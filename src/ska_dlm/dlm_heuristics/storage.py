@@ -36,7 +36,9 @@ class UpdateStorageUsageHeuristic(BaseHeuristic):
                     if not config:
                         raise RuntimeError("No rclone configuration found")
                     volume = f"{config[0]['name']}:{config[0].get('root_path', '/')}"
-                    about = dlm_storage_requests.rclone_about(volume)
+                    about = dlm_storage_requests._rclone_about(  # pylint: disable=protected-access
+                        volume, backend_config=config[0]
+                    )
                     total = int(about.get("total", -1))
                     used_stmt = select(func.coalesce(func.sum(DataItem.item_size), 0)).where(
                         DataItem.storage_id == storage_id,

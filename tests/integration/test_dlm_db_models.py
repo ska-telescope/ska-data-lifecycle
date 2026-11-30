@@ -28,7 +28,6 @@ from ska_dlm.dlm_db import (
     StorageType,
 )
 from ska_dlm.dlm_migration.dlm_migration_requests import _copy_data_item
-from ska_dlm.dlm_migration.rclone_worker import _source_tree_fingerprint
 from ska_dlm.exceptions import UnmetPreconditionForOperation
 
 
@@ -45,65 +44,35 @@ def test_table_names():
 
 @pytest.mark.integration_test
 @pytest.mark.asyncio
-@pytest.mark.parametrize("relationship", ["legacy", "association"])
-async def test_source_tree_snapshot_blocks_concurrent_children(engine, relationship):
-    """Source snapshots prevent phantom children until the transaction commits."""
+async def test_migration_source_must_be_ready_and_not_deleted(engine):
+    """Only non-deleted READY data items pass the migration source query."""
     factory = sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
-    root_uid = uuid.uuid4()
-    child_uid = uuid.uuid4()
-    ready = asyncio.Event()
-    writer_task = None
-
-    async def insert_child():
-        async with factory() as db_session:
-            async with db_session.begin():
-                ready.set()
-                if relationship == "legacy":
-                    db_session.add(
-                        DataItem(
-                            UID=child_uid, parents=root_uid, uri="/root/child", item_type="file"
-                        )
-                    )
-                else:
-                    db_session.add(
-                        DataItemChildren(parent_data_item_uid=root_uid, data_item_uid=child_uid)
-                    )
-                await db_session.flush()
-
+    ready_uid, deleted_uid, initial_uid = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    uids = [ready_uid, deleted_uid, initial_uid]
     try:
         async with factory() as db_session:
             async with db_session.begin():
-                db_session.add(DataItem(UID=root_uid, uri="/root", item_type="container"))
-                if relationship == "association":
-                    db_session.add(DataItem(UID=child_uid, uri="/root/child", item_type="file"))
-
-        async with factory() as db_session:
-            async with db_session.begin():
-                initial = await _source_tree_fingerprint(db_session, root_uid)
-                writer_task = asyncio.create_task(insert_child())
-                await ready.wait()
-                with pytest.raises(asyncio.TimeoutError):
-                    await asyncio.wait_for(asyncio.shield(writer_task), timeout=0.2)
-
-        await asyncio.wait_for(writer_task, timeout=5)
-        async with factory() as db_session:
-            async with db_session.begin():
-                changed = await _source_tree_fingerprint(db_session, root_uid)
-        assert changed != initial
-    finally:
-        if writer_task is not None and not writer_task.done():
-            writer_task.cancel()
-            await asyncio.gather(writer_task, return_exceptions=True)
-        async with factory() as db_session:
-            async with db_session.begin():
-                await db_session.execute(
-                    delete(DataItemChildren).where(
-                        DataItemChildren.parent_data_item_uid == root_uid
+                db_session.add_all(
+                    [
+                        DataItem(UID=ready_uid, item_state=ItemState.READY, deleted=False),
+                        DataItem(UID=deleted_uid, item_state=ItemState.READY, deleted=True),
+                        DataItem(UID=initial_uid, item_state=ItemState.INITIALISED, deleted=False),
+                    ]
+                )
+        for uid, error in (
+            (ready_uid, "not associated with a storage"),
+            (deleted_uid, "No READY data item"),
+            (initial_uid, "No READY data item"),
+        ):
+            async with factory() as db_session:
+                with pytest.raises(UnmetPreconditionForOperation, match=error):
+                    await _copy_data_item(
+                        db_session, uid=str(uid), destination_id=str(uuid.uuid4())
                     )
-                )
-                await db_session.execute(
-                    delete(DataItem).where(DataItem.UID.in_([root_uid, child_uid]))
-                )
+    finally:
+        async with factory() as db_session:
+            async with db_session.begin():
+                await db_session.execute(delete(DataItem).where(DataItem.UID.in_(uids)))
 
 
 @pytest.mark.integration_test
@@ -158,7 +127,12 @@ async def test_concurrent_migrations_reserve_overlapping_destinations(engine):
                         for storage_id in (source_id, destination_id)
                     ]
                     + [
-                        DataItem(UID=uid, storage_id=source_id, uri=f"/source/{uid}")
+                        DataItem(
+                            UID=uid,
+                            storage_id=source_id,
+                            uri=f"/source/{uid}",
+                            item_state=ItemState.READY,
+                        )
                         for uid in source_uids
                     ]
                 )

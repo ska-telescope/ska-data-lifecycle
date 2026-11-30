@@ -103,8 +103,8 @@ async def test_publication_error_requires_reconciliation(monkeypatch):
     async def lock_source(*_args):
         return source
 
-    async def load_context(*_args):
-        return storage, config, storage, config
+    async def load_destination_config(*_args):
+        return config
 
     async def add_event(**kwargs):
         events.append(kwargs)
@@ -113,8 +113,8 @@ async def test_publication_error_requires_reconciliation(monkeypatch):
         raise embedded_rclone.RcloneException({"error": "connection lost during move"}, 500)
 
     monkeypatch.setattr(rclone_worker, "_lock_source_item", lock_source)
-    monkeypatch.setattr(rclone_worker, "_load_copy_context", load_context)
-    monkeypatch.setattr(rclone_worker, "_verify_and_publish", fail_publication)
+    monkeypatch.setattr(rclone_worker, "_load_destination_config", load_destination_config)
+    monkeypatch.setattr(rclone_worker, "_publish_staged", fail_publication)
     monkeypatch.setattr(rclone_worker, "add_outbox_event", add_event)
     monkeypatch.setattr(rclone_worker, "_migration_to_dict", lambda item: dict(item.job_status))
     status = {
@@ -138,8 +138,8 @@ async def test_publication_error_requires_reconciliation(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_changed_source_tree_cannot_be_finalized(monkeypatch):
-    """A child change during a copy must not create READY destination records."""
+async def test_successful_copy_publishes_without_tree_verification(monkeypatch):
+    """A successful copy is published without verifying a source tree snapshot."""
     source = DataItem(UID=uuid.uuid4(), uri="/source", item_type="container")
     migration = SimpleNamespace(
         migration_id=1,
@@ -164,11 +164,8 @@ async def test_changed_source_tree_cannot_be_finalized(monkeypatch):
     async def lock_source(*_args):
         return source
 
-    async def load_context(*_args):
-        return storage, config, storage, config
-
-    async def tree_fingerprint(*_args):
-        return "changed"
+    async def load_destination_config(*_args):
+        return config
 
     async def create_tree(*_args):
         created.append(True)
@@ -177,9 +174,8 @@ async def test_changed_source_tree_cannot_be_finalized(monkeypatch):
         pass
 
     monkeypatch.setattr(rclone_worker, "_lock_source_item", lock_source)
-    monkeypatch.setattr(rclone_worker, "_load_copy_context", load_context)
-    monkeypatch.setattr(rclone_worker, "_verify_and_publish", lambda *_args: None)
-    monkeypatch.setattr(rclone_worker, "_source_tree_fingerprint", tree_fingerprint, raising=False)
+    monkeypatch.setattr(rclone_worker, "_load_destination_config", load_destination_config)
+    monkeypatch.setattr(rclone_worker, "_publish_staged", lambda *_args: None)
     monkeypatch.setattr(rclone_worker, "_create_destination_tree", create_tree)
     monkeypatch.setattr(rclone_worker, "add_outbox_event", add_event)
     monkeypatch.setattr(rclone_worker, "_migration_to_dict", lambda item: dict(item.job_status))
@@ -195,10 +191,9 @@ async def test_changed_source_tree_cannot_be_finalized(monkeypatch):
 
     await rclone_worker._finish_migration(Session(), migration, None, status, None, success=True)
 
-    assert not created
-    assert migration.complete is False
-    assert migration.job_status["reconciliation_required"] is True
-    assert "tree" in migration.job_status["error"].lower()
+    assert created == [True]
+    assert migration.complete is True
+    assert migration.job_status["success"] is True
 
 
 @pytest.mark.asyncio
@@ -257,21 +252,16 @@ async def test_uncertain_submission_keeps_claim_without_failing_job(monkeypatch)
         """Simulate staging setup before a lost submission response."""
 
         def rpc(self, method, **_parameters):
-            """Return empty stage information and a deterministic hash."""
+            """Return empty stage information."""
             if method == "operations/stat":
                 assert not _parameters["remote"].startswith("/")
                 return {"item": None}
-            if method == "operations/hashsum":
-                return {"hashsum": ["sha256  file"]}
+            assert method != "operations/hashsum"
             return {}
 
     def fail_submission(*_args):
         raise RuntimeError("response lost")
 
-    async def fingerprint_tree(*_args):
-        return "tree"
-
-    monkeypatch.setattr(rclone_worker, "_source_tree_fingerprint", fingerprint_tree)
     monkeypatch.setattr(rclone_worker, "_execute_rclone_copy", fail_submission)
     assert await _dispatch_migration(Session, 1, FakeRclone(), "worker-1")
     assert migration.complete is False
@@ -351,14 +341,13 @@ async def test_copy_submission_waits_for_claim_commit(  # noqa: C901
             )
 
     class FakeRclone:  # pylint: disable=too-few-public-methods
-        """Supply empty staging and deterministic source fingerprint results."""
+        """Supply empty staging results."""
 
         def rpc(self, method, **_parameters):
-            """Return deterministic stat and hash results."""
+            """Return empty staging stat results."""
             if method == "operations/stat":
                 return {"item": None}
-            if method == "operations/hashsum":
-                return {"hashsum": ["sha256  file"]}
+            assert method != "operations/hashsum"
             return {}
 
     def submit(*_args):
@@ -367,10 +356,6 @@ async def test_copy_submission_waits_for_claim_commit(  # noqa: C901
         events.append("submit")
         return 42, "copy command"
 
-    async def fingerprint_tree(*_args):
-        return "tree"
-
-    monkeypatch.setattr(rclone_worker, "_source_tree_fingerprint", fingerprint_tree)
     monkeypatch.setattr(rclone_worker, "_execute_rclone_copy", submit)
     if fail_claim_commit:
         with pytest.raises(RuntimeError, match="claim commit failed"):

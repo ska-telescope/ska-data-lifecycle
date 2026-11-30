@@ -178,9 +178,14 @@ If your destination storage isn't known to DLM, first initialise it (using the m
 
 .. warning::
 
-   The worker verifies source and staged content, checks that the destination
-   is absent, then uses a best-effort Rclone move and verifies the published
-   content. The absence check and move are not atomic: an external writer can
+   The worker trusts Rclone's copy success, checks that the destination is
+   absent, then uses a best-effort Rclone move to publish the staged data.
+   DLM does not independently hash or verify the source, staged, or published
+   content, and copied data items retain existing checksum metadata without
+   verifying it. Rclone's RC job results do not expose per-file transfer-time
+   hashes to DLM. Rclone's own checksum handling remains enabled and may
+   require additional reads or pre-upload hashing for some backends.
+   The absence check and move are not atomic: an external writer can
    race publication and its data may be overwritten. Coordinate other writers
    to both the destination and staging paths, and keep the source immutable
    throughout the migration. Database transactions do not make storage
@@ -198,8 +203,10 @@ If your destination storage isn't known to DLM, first initialise it (using the m
    stop after five total copy attempts. Fatal or non-retryable errors fail;
    missing retry classification requires reconciliation. A worker restart
    quarantines unfinished jobs because the previous worker might still be
-   running. Retries reuse the owned staging path and stop if source bytes
-   change. Rclone 1.75.1 restarts S3 multipart transfers rather than resuming
+   running. Retries reuse the owned staging path without checking whether
+   source bytes or the source data-item tree changed. Files removed from a
+   source container between attempts can remain in staging and be published.
+   Rclone 1.75.1 restarts S3 multipart transfers rather than resuming
    uploaded parts. If ``leave_parts_on_error`` is enabled, configure an S3
    lifecycle rule to abort incomplete multipart uploads.
 

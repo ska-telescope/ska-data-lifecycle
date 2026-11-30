@@ -561,21 +561,28 @@ def check_storage_access(
         return False
     storage_id = storages[0]["storage_id"]
     storage_name = storages[0]["storage_name"]
-    config = get_storage_config(storage_id=storage_id, storage_name=storage_name)
+    config = get_storage_config(storage_id=storage_id)
     if not config:
         raise UnmetPreconditionForOperation(
             "No valid configuration for storage found!", storage_name
         )
     volume_name = f"{config[0]['name']}:{config[0].get('root_path', '/')}"
-    has_access, _ = rclone_access(volume=volume_name, remote_file_path=remote_file_path)
+    has_access, _ = _rclone_access(volume_name, remote_file_path, backend_config=config[0])
     return has_access
 
 
 def _rclone_config_for_volume(volume: str) -> dict:
     """Load the backend configuration matching a Rclone volume from the database."""
     backend_name = volume.partition(":")[0]
-    configs = get_storage_config()
-    matches = [config for config in configs if config.get("name") == backend_name]
+    rows = DB.select(
+        CONFIG.DLM.storage_config_table,
+        params={
+            "limit": 2,
+            "config_type": f"eq.{ConfigType.RCLONE.value}",
+            "config->>name": f"eq.{backend_name}",
+        },
+    )
+    matches = [row["config"] for row in rows]
     if len(matches) != 1:
         raise UnmetPreconditionForOperation(
             f"Expected one Rclone configuration for backend {backend_name!r}, found {len(matches)}"
@@ -583,10 +590,16 @@ def _rclone_config_for_volume(volume: str) -> dict:
     return rclone_config_for_process(matches[0])
 
 
-def _rclone_rpc(volume: str, method: str, **parameters) -> dict:
+def _rclone_rpc(
+    volume: str, method: str, *, backend_config: dict | None = None, **parameters
+) -> dict:
     """Load the backend from the database and invoke one embedded Rclone operation."""
     global _rclone  # pylint: disable=global-statement
-    config = _rclone_config_for_volume(volume)
+    config = (
+        rclone_config_for_process(backend_config)
+        if backend_config is not None
+        else _rclone_config_for_volume(volume)
+    )
     with _rclone_lock:
         if _rclone is None:
             _rclone = Rclone()
@@ -614,10 +627,18 @@ def rclone_access(
     tuple[bool, dict | None]
         True if accessable, and the rclone file stats as json.
     """
+    return _rclone_access(volume, remote_file_path)
+
+
+def _rclone_access(
+    volume: str, remote_file_path: str = "", *, backend_config: dict | None = None
+) -> tuple[bool, dict | None]:
+    """Check access using an optional previously selected backend config."""
     try:
         response = _rclone_rpc(
             volume,
             "operations/stat",
+            backend_config=backend_config,
             fs=volume,
             remote=remote_file_path,
             **{"s3-no-check-bucket": True},
@@ -653,8 +674,13 @@ def rclone_about(volume: str) -> dict:
     RuntimeError
         If the rclone server returns a non-success HTTP status code.
     """
+    return _rclone_about(volume)
+
+
+def _rclone_about(volume: str, *, backend_config: dict | None = None) -> dict:
+    """Retrieve usage using an optional previously selected backend config."""
     try:
-        return _rclone_rpc(volume, "operations/about", fs=volume)
+        return _rclone_rpc(volume, "operations/about", backend_config=backend_config, fs=volume)
     except (RcloneException, UnmetPreconditionForOperation):
         logger.warning("Rclone about request failed for %s", volume, exc_info=True)
         return {"total": -1}
@@ -677,13 +703,20 @@ def rclone_delete(volume: str, fpath: str, item_type: str = "file") -> bool:
     bool
         True if successful
     """
-    has_access, _ = rclone_access(volume, fpath)
+    return _rclone_delete(volume, fpath, item_type)
+
+
+def _rclone_delete(
+    volume: str, fpath: str, item_type: str, *, backend_config: dict | None = None
+) -> bool:
+    """Delete a payload using an optional previously selected backend config."""
+    has_access, _ = _rclone_access(volume, fpath, backend_config=backend_config)
     if not has_access:
         logger.error("Can't access %s on %s!", fpath, volume)
         return False
     method = "operations/purge" if item_type.lower() == "container" else "operations/deletefile"
     try:
-        _rclone_rpc(volume, method, fs=volume, remote=fpath)
+        _rclone_rpc(volume, method, backend_config=backend_config, fs=volume, remote=fpath)
     except (RcloneException, UnmetPreconditionForOperation):
         logger.warning("Rclone failed to delete %s from %s", fpath, volume, exc_info=True)
         return False
@@ -862,7 +895,7 @@ def delete_data_item_payload(uid: str, item_type: str = "file", item_name: str =
     config = get_storage_config(storage["storage_id"])[0]
     volume_name = f"{config['name']}:{config.get('root_path', '/')}"
 
-    has_access, _ = rclone_access(volume_name)
+    has_access, _ = _rclone_access(volume_name, backend_config=config)
     if not has_access:
         return False
     source_storage = query_storage(storage_id=storage["storage_id"])
@@ -871,7 +904,7 @@ def delete_data_item_payload(uid: str, item_type: str = "file", item_name: str =
             f"Unable to get source storage: {storage['storage_id']}."
         )
     delete_path = f"{source_storage[0]['root_directory']}/{storage['uri']}".replace("//", "/")
-    if not rclone_delete(volume_name, delete_path, item_type):
+    if not _rclone_delete(volume_name, delete_path, item_type, backend_config=config):
         logger.warning(
             "rclone unable to delete data item payload: %s %s of type %s",
             item_name,

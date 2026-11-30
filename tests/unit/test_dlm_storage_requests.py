@@ -1,4 +1,4 @@
-# pylint: disable=C0116
+# pylint: disable=C0116,protected-access
 """Storage requests tests."""
 
 from concurrent.futures import ThreadPoolExecutor
@@ -35,6 +35,32 @@ def test_get_storage_config_without_storage_filters_by_config_type(monkeypatch):
     assert calls[0][1]["config_type"] == "eq.rclone"
 
 
+def test_volume_lookup_filters_by_backend_before_limit(monkeypatch):
+    """A backend beyond the first unfiltered page is still selected."""
+    configs = [{"name": f"other-{index}"} for index in range(1001)] + [{"name": "target"}]
+    queries = []
+
+    def select(_table, params):
+        queries.append(params)
+        name = params["config->>name"].removeprefix("eq.")
+        matches = [{"config": config} for config in configs if config["name"] == name]
+        return matches[: params["limit"]]
+
+    monkeypatch.setattr(ds.DB, "select", select)
+    assert ds._rclone_config_for_volume("target:/") == {"name": "target"}
+    assert queries == [{"limit": 2, "config_type": "eq.rclone", "config->>name": "eq.target"}]
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_volume_lookup_rejects_missing_or_duplicate_backend(monkeypatch, count):
+    """Missing and ambiguous backend names remain explicit errors."""
+    monkeypatch.setattr(
+        ds.DB, "select", lambda _table, params: [{"config": {"name": "target"}}] * count
+    )
+    with pytest.raises(ds.UnmetPreconditionForOperation, match=f"found {count}"):
+        ds._rclone_config_for_volume("target:/")
+
+
 class _FakeRclone:
     """Record embedded Rclone calls and provide configured responses."""
 
@@ -63,7 +89,7 @@ def _configure_backend(monkeypatch, config=None):
         "parameters": {"remote": "/"},
     }
     monkeypatch.setattr(ds, "_rclone", None)
-    monkeypatch.setattr(ds, "get_storage_config", lambda: [backend_config])
+    monkeypatch.setattr(ds.DB, "select", lambda _table, params: [{"config": backend_config}])
     monkeypatch.setattr(ds, "rclone_config_for_process", lambda value: value)
     return backend_config
 
@@ -86,6 +112,52 @@ def test_rclone_access_loads_config_from_database(monkeypatch):
         ),
     ]
     assert not rclone.closed
+
+
+def test_storage_access_uses_selected_config_without_volume_lookup(monkeypatch):
+    """ID-based access does not scan or reselect the backend."""
+    config = _configure_backend(monkeypatch)
+    monkeypatch.setattr(
+        ds, "query_storage", lambda **_kwargs: [{"storage_id": "id", "storage_name": "archive"}]
+    )
+    monkeypatch.setattr(ds, "get_storage_config", lambda **_kwargs: [config])
+    monkeypatch.setattr(
+        ds.DB, "select", lambda *_args, **_kwargs: pytest.fail("unexpected config lookup")
+    )
+    rclone = _FakeRclone({"operations/stat": {"item": {"name": "file"}}})
+    monkeypatch.setattr(ds, "Rclone", lambda: rclone)
+
+    assert ds.check_storage_access(storage_id="id", remote_file_path="file")
+    assert rclone.calls[0] == ("config/create", config)
+
+
+def test_delete_payload_uses_selected_config_for_every_operation(monkeypatch):
+    """Payload access and deletion use the ID-selected backend, not a second lookup."""
+    config = _configure_backend(monkeypatch)
+    monkeypatch.setattr(ds, "get_storage_config", lambda *_args, **_kwargs: [config])
+    monkeypatch.setattr(
+        ds.DB, "select", lambda *_args, **_kwargs: pytest.fail("unexpected config lookup")
+    )
+    monkeypatch.setattr(
+        ds, "query_item_storage", lambda **_kwargs: [{"storage_id": "id", "uri": "/file"}]
+    )
+    monkeypatch.setattr(ds, "query_storage", lambda **_kwargs: [{"root_directory": "/"}])
+    states = []
+    monkeypatch.setattr(ds, "set_state", lambda uid, state: states.append((uid, state)))
+    rclone = _FakeRclone({"operations/stat": {"item": {"name": "file"}}})
+    monkeypatch.setattr(ds, "Rclone", lambda: rclone)
+
+    assert ds.delete_data_item_payload("uid")
+    assert [method for method, _ in rclone.calls] == [
+        "config/create",
+        "operations/stat",
+        "config/create",
+        "operations/stat",
+        "config/create",
+        "operations/deletefile",
+    ]
+    assert [params for method, params in rclone.calls if method == "config/create"] == [config] * 3
+    assert states == [("uid", ds.ItemState.DELETED)]
 
 
 def test_rclone_access_failure_logs_warning(monkeypatch, caplog):
@@ -128,7 +200,7 @@ def test_rclone_reuses_binding_with_updated_config_after_rpc_error(monkeypatch):
 
     assert ds.rclone_access("myvolume:/") == (False, None)
     new_config = {**config, "parameters": {"remote": "/new"}}
-    monkeypatch.setattr(ds, "get_storage_config", lambda: [new_config])
+    monkeypatch.setattr(ds.DB, "select", lambda _table, params: [{"config": new_config}])
     assert ds.rclone_about("myvolume:/") == {}
 
     assert len(constructions) == 1
@@ -184,10 +256,11 @@ def test_rclone_initializes_once_for_concurrent_first_requests(monkeypatch):
     constructions = []
     rclone = _FakeRclone()
 
-    def get_config():
+    def get_config(_table, params):
+        del params
         if constructor_entered.is_set():
             second_config_lookup.set()
-        return [config]
+        return [{"config": config}]
 
     def create_rclone():
         constructions.append(True)
@@ -195,7 +268,7 @@ def test_rclone_initializes_once_for_concurrent_first_requests(monkeypatch):
         assert release_constructor.wait(5)
         return rclone
 
-    monkeypatch.setattr(ds, "get_storage_config", get_config)
+    monkeypatch.setattr(ds.DB, "select", get_config)
     monkeypatch.setattr(ds, "Rclone", create_rclone)
     with ThreadPoolExecutor(max_workers=2) as executor:
         first = executor.submit(ds.rclone_about, "myvolume:/")
@@ -221,10 +294,11 @@ def test_rclone_serializes_concurrent_configuration_and_rpc(monkeypatch):
     calls = []
     constructions = []
 
-    def get_config():
+    def get_config(_table, params):
+        del params
         if first_config_entered.is_set():
             second_config_lookup.set()
-        return [config]
+        return [{"config": config}]
 
     class BlockingRclone(_FakeRclone):
         """Block the first configuration call while another request starts."""
@@ -239,7 +313,7 @@ def test_rclone_serializes_concurrent_configuration_and_rpc(monkeypatch):
                     second_config_entered.set()
             return super().rpc(method, **parameters)
 
-    monkeypatch.setattr(ds, "get_storage_config", get_config)
+    monkeypatch.setattr(ds.DB, "select", get_config)
     monkeypatch.setattr(ds, "Rclone", lambda: constructions.append(True) or BlockingRclone())
     with ThreadPoolExecutor(max_workers=2) as executor:
         first = executor.submit(ds.rclone_about, "myvolume:/")
@@ -268,7 +342,7 @@ def test_rclone_serializes_concurrent_configuration_and_rpc(monkeypatch):
 )
 def test_rclone_delete_uses_embedded_operation(monkeypatch, item_type, expected_method):
     """File and container deletion dispatch to their matching Rclone RPC."""
-    monkeypatch.setattr(ds, "rclone_access", lambda *_args, **_kwargs: (True, {}))
+    monkeypatch.setattr(ds, "_rclone_access", lambda *_args, **_kwargs: (True, {}))
     calls = []
     monkeypatch.setattr(
         ds,
@@ -277,7 +351,13 @@ def test_rclone_delete_uses_embedded_operation(monkeypatch, item_type, expected_
     )
 
     assert ds.rclone_delete("myvolume:/", "/path", item_type) is True
-    assert calls == [("myvolume:/", expected_method, {"fs": "myvolume:/", "remote": "/path"})]
+    assert calls == [
+        (
+            "myvolume:/",
+            expected_method,
+            {"backend_config": None, "fs": "myvolume:/", "remote": "/path"},
+        )
+    ]
 
 
 def test_create_storage_config_only_persists_database_record(monkeypatch):

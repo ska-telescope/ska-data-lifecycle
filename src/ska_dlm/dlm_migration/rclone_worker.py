@@ -3,8 +3,6 @@
 # pylint: disable=too-many-lines
 
 import asyncio
-import hashlib
-import json
 import logging
 import os
 import posixpath
@@ -14,7 +12,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
 
-from sqlalchemy import and_, or_, select, text
+from sqlalchemy import and_, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
@@ -32,7 +30,7 @@ from ska_dlm.dlm_db import (
 from ska_dlm.dlm_outbox.outbox import add_outbox_event
 
 from ..embedded_rclone import Rclone, RcloneException, rclone_config_for_process
-from .dlm_migration_requests import _migration_to_dict, _serialize_value, _storage_remote_path
+from .dlm_migration_requests import _migration_to_dict, _storage_remote_path
 
 logger = logging.getLogger(__name__)
 _BATCH_SIZE = 50
@@ -89,70 +87,27 @@ def _remote_retry_enabled(source_config: dict, destination_config: dict) -> bool
     )
 
 
-def _content_fingerprint(rclone: RcloneRPCClient, fs_path: str, *, is_container: bool) -> str:
-    """Hash every file's bytes and relative path without trusting backend hashes."""
-    result = rclone.rpc(
-        "operations/hashsum",
-        fs=fs_path,
-        hashType="SHA-256",
-        # Download bytes to avoid trusting backend-provided checksums or metadata.
-        download=True,
-    )
-    hashes = result.get("hashsum")
-    if not isinstance(hashes, list) or not all(isinstance(item, str) for item in hashes):
-        raise ValueError(f"Rclone could not verify content at {fs_path}")
-    normalized = []
-    for item in hashes:
-        digest, separator, path = item.partition("  ")
-        if not separator or not digest:
-            raise ValueError(f"Rclone returned an invalid content hash for {fs_path}")
-        # Container paths distinguish files; a standalone file's remote name is immaterial.
-        normalized.append((path if is_container else "", digest))
-    # Sort before hashing so Rclone's result order does not affect the snapshot.
-    payload = json.dumps(sorted(normalized), separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
-
-
-# pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
-def _verify_and_publish(
+# pylint: disable=too-many-arguments,too-many-positional-arguments
+def _publish_staged(
     rclone: RcloneRPCClient,
-    source_config: dict,
     destination_config: dict,
-    source_storage_root: str,
-    source_uri: str,
     destination_storage_root: str,
     destination_uri: str,
     staging_uri: str,
     item_type: str,
-    source_fingerprint: str,
 ) -> None:
-    """Verify staged data and publish using Rclone's best-effort move."""
-    source_fs = _rclone_backend(source_config)
+    """Publish staged data using Rclone's best-effort move."""
     destination_fs = _rclone_backend(destination_config)
-    source_path = _storage_remote_path(source_storage_root, source_uri)
     destination_path = _storage_remote_path(destination_storage_root, destination_uri)
     staging_path = _storage_remote_path(destination_storage_root, staging_uri)
     is_container = item_type == "container"
 
-    rclone.rpc("config/create", **rclone_config_for_process(source_config))
-    rclone.rpc("config/create", **rclone_config_for_process(destination_config))
-    if (
-        _content_fingerprint(rclone, f"{source_fs}{source_path}", is_container=is_container)
-        != source_fingerprint
-    ):
-        raise ValueError("Source content changed during migration; refusing to publish")
-
+    rclone.rpc("config/create", **_copy_backend_config(destination_config))
     stage_info = rclone.rpc("operations/stat", fs=destination_fs, remote=staging_path.lstrip("/"))
     if "item" not in stage_info:
         raise ValueError("Rclone returned an invalid staging stat response")
     if stage_info["item"] is None:
         raise ValueError("Migration staging data is missing; publication requires reconciliation")
-    if (
-        _content_fingerprint(rclone, f"{destination_fs}{staging_path}", is_container=is_container)
-        != source_fingerprint
-    ):
-        raise ValueError("Staged content does not match the source snapshot")
-
     destination_info = rclone.rpc(
         "operations/stat", fs=destination_fs, remote=destination_path.lstrip("/")
     )
@@ -175,13 +130,6 @@ def _verify_and_publish(
             dstFs=destination_fs,
             dstRemote=destination_path,
         )
-    if (
-        _content_fingerprint(
-            rclone, f"{destination_fs}{destination_path}", is_container=is_container
-        )
-        != source_fingerprint
-    ):
-        raise ValueError("Published content does not match the source snapshot")
 
 
 # pylint: disable=too-many-locals
@@ -193,6 +141,7 @@ async def _prepare_remote_retry(
     worker_state: dict,
 ) -> tuple[uuid.UUID, tuple[Any, ...]] | None:
     """Prepare a durable claim for an S3 or SFTP retry."""
+    del rclone
     source_item = await _lock_source_item(session, migration)
     if source_item is None:
         return None
@@ -208,22 +157,9 @@ async def _prepare_remote_retry(
         if not _remote_retry_enabled(source_config_data, destination_config_data):
             return None
 
-        source_fingerprint = worker_state.get("source_fingerprint")
         staging_path = worker_state.get("staging_path")
-        if not isinstance(source_fingerprint, str) or not isinstance(staging_path, str):
-            raise ValueError("Remote retry is missing its source snapshot or staging path")
-        source_path = (
-            f"{_rclone_backend(source_config_data)}"
-            f"{_storage_remote_path(source_storage.root_directory or '/', source_item.uri or '')}"
-        )
-        current_fingerprint = await asyncio.to_thread(
-            _content_fingerprint,
-            rclone,
-            source_path,
-            is_container=source_item.item_type == "container",
-        )
-        if current_fingerprint != source_fingerprint:
-            raise ValueError("Source content changed between retries; refusing to continue")
+        if not isinstance(staging_path, str) or not staging_path:
+            raise ValueError("Remote retry is missing its staging path")
 
         # This resubmits a full copy to the stable staging key; Rclone does not resume
         # the previous multipart upload.
@@ -289,16 +225,22 @@ def _copy_request(
         return "sync/copy", {
             "srcFs": f"{src_fs}{src_root_dir}/{src_remote}",
             "dstFs": f"{dst_fs}{dest_abs_path}",
-            "no-check-dest": True,
-            "s3-no-check-bucket": True,
+            "_config": {"NoCheckDest": True},
         }
     return "operations/copyfile", {
         "srcFs": f"{src_fs}{src_root_dir}",
         "srcRemote": src_remote,
         "dstFs": dst_fs,
         "dstRemote": dest_abs_path,
-        "s3-no-check-bucket": True,
     }
+
+
+def _copy_backend_config(config: dict) -> dict:
+    """Apply copy-specific backend options without modifying the database config."""
+    config = rclone_config_for_process(config)
+    if config.get("type") == "s3":
+        return {**config, "parameters": {**config.get("parameters", {}), "no_check_bucket": True}}
+    return config
 
 
 # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
@@ -316,8 +258,8 @@ def _execute_rclone_copy(
     execution_id: str,
 ) -> tuple[int, str]:
     """Create the required remotes and submit one asynchronous Rclone copy."""
-    rclone.rpc("config/create", **rclone_config_for_process(source_config))
-    rclone.rpc("config/create", **rclone_config_for_process(destination_config))
+    rclone.rpc("config/create", **_copy_backend_config(source_config))
+    rclone.rpc("config/create", **_copy_backend_config(destination_config))
     method, parameters = _copy_request(
         src_fs,
         src_remote,
@@ -435,28 +377,6 @@ async def _load_source_tree(
     return items, list(edges)
 
 
-async def _source_tree_fingerprint(session: AsyncSession, root_uid: uuid.UUID) -> str:
-    """Lock data-item writes and fingerprint the tree through the current transaction."""
-    await session.execute(
-        text("LOCK TABLE dlm.data_item, dlm.data_item_children IN SHARE ROW EXCLUSIVE MODE")
-    )
-    items, edges = await _load_source_tree(session, root_uid)
-    if not items:
-        raise ValueError(f"Source data item {root_uid} no longer exists")
-    nodes = [
-        {
-            attribute.key: _serialize_value(getattr(item, attribute.key))
-            for attribute in DataItem.__mapper__.column_attrs
-        }
-        for _, item in sorted(items.items(), key=lambda entry: str(entry[0]))
-    ]
-    relations = sorted((str(parent), str(child)) for parent, child in edges)
-    payload = json.dumps(
-        {"nodes": nodes, "edges": relations}, sort_keys=True, separators=(",", ":")
-    ).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
-
-
 # pylint: disable=too-many-locals
 async def _create_destination_tree(
     session: AsyncSession,
@@ -569,6 +489,22 @@ async def _load_copy_context(session: AsyncSession, migration: Migration):
     return config_rows
 
 
+async def _load_destination_config(session: AsyncSession, migration: Migration) -> StorageConfig:
+    """Load the destination config needed to publish a completed copy."""
+    config = await session.scalar(
+        select(StorageConfig)
+        .where(
+            StorageConfig.storage_id == migration.destination_storage_id,
+            StorageConfig.config_type == ConfigType.RCLONE,
+        )
+        .order_by(StorageConfig.config_date)
+        .limit(1)
+    )
+    if config is None:
+        raise ValueError("Destination Rclone configuration not found")
+    return config
+
+
 async def _cleanup_partial_destination(
     session: AsyncSession, migration: Migration, rclone: Rclone
 ) -> None:
@@ -614,37 +550,19 @@ async def _finish_migration(
         try:
             if not isinstance(worker_state, dict):
                 raise ValueError("Migration worker state is invalid")
-            (
-                source_storage_row,
-                source_config_row,
-                _,
-                destination_config_row,
-            ) = await _load_copy_context(session, migration)
+            destination_config_row = await _load_destination_config(session, migration)
             staging_path = worker_state.get("staging_path")
-            source_fingerprint = worker_state.get("source_fingerprint")
-            source_tree_fingerprint = worker_state.get("source_tree_fingerprint")
-            if (
-                not isinstance(staging_path, str)
-                or not isinstance(source_fingerprint, str)
-                or not isinstance(source_tree_fingerprint, str)
-            ):
-                raise ValueError("Migration staging or source snapshot is missing")
+            if not isinstance(staging_path, str) or not staging_path:
+                raise ValueError("Migration staging path is missing")
             await asyncio.to_thread(
-                _verify_and_publish,
+                _publish_staged,
                 rclone,
-                source_config_row.config,
                 destination_config_row.config,
-                source_storage_row.root_directory or "/",
-                source_item.uri or "",
                 destination_storage.root_directory or "/",
                 migration.destination_path or source_item.uri or "",
                 staging_path,
                 source_item.item_type,
-                source_fingerprint,
             )
-            current_tree_fingerprint = await _source_tree_fingerprint(session, source_item.UID)
-            if current_tree_fingerprint != source_tree_fingerprint:
-                raise ValueError("Source data-item tree changed during migration")
         except (OSError, RcloneException, RuntimeError, TypeError, ValueError) as exc:
             logger.exception(
                 "Publication of migration %s requires reconciliation", migration.migration_id
@@ -1065,18 +983,15 @@ async def _dispatch_queued_migration(
         await asyncio.to_thread(
             rclone.rpc,
             "config/create",
-            **rclone_config_for_process(source_config_data),
+            **_copy_backend_config(source_config_data),
         )
         await asyncio.to_thread(
             rclone.rpc,
             "config/create",
-            **rclone_config_for_process(destination_config_data),
+            **_copy_backend_config(destination_config_data),
         )
-        source_fingerprint = worker_state.get("source_fingerprint")
-        source_tree_fingerprint = worker_state.get("source_tree_fingerprint")
-        if source_fingerprint is None:
-            # Never adopt a leftover stage unless its ownership and source snapshot
-            # were persisted by this migration.
+        if not worker_state.get("staging_path"):
+            # Never adopt a leftover stage without a persisted owner record.
             stage_info = await asyncio.to_thread(
                 rclone.rpc,
                 "operations/stat",
@@ -1091,23 +1006,8 @@ async def _dispatch_queued_migration(
                 raise ValueError(
                     "Migration staging path already exists without a saved owner record"
                 )
-            source_remote_path = _storage_remote_path(
-                source_storage_row.root_directory or "/", source_item.uri or ""
-            )
-            source_fs_path = f"{_rclone_backend(source_config_data)}{source_remote_path}"
-            source_fingerprint = await asyncio.to_thread(
-                _content_fingerprint,
-                rclone,
-                source_fs_path,
-                is_container=source_item.item_type == "container",
-            )
-            source_tree_fingerprint = await _source_tree_fingerprint(session, source_item.UID)
-        elif not isinstance(source_tree_fingerprint, str):
-            raise ValueError("Migration source data-item tree snapshot is missing")
         worker_state.update(
             staging_path=stage_path,
-            source_fingerprint=source_fingerprint,
-            source_tree_fingerprint=source_tree_fingerprint,
             retry_enabled=_remote_retry_enabled(source_config_data, destination_config_data),
             retry_count=worker_state.get("retry_count", 0),
         )
