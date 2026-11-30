@@ -22,4 +22,4 @@ databaseChangeLog:
   - include:
       file: 14_2.5_release.sql
   - include:
-      file: 12_2.6_release.sql
+      file: 2.6_release.sql
