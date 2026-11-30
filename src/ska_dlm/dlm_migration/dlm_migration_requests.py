@@ -413,6 +413,13 @@ async def _copy_data_item(  # noqa: C901
         if username is None:
             raise ValueError("Username not found in profile")
 
+    # Source DataItems must be not deleted, not archived, and in READY state
+    source_filter = (
+        source_filter.where(DataItem.deleted.is_(False))
+        .where(DataItem.archived.is_(False))
+        .where(DataItem.item_state.is_(ItemState.READY))
+    )
+
     transaction = session.begin_nested() if session.in_transaction() else session.begin()
     async with transaction:
         source_item = await session.scalar(
@@ -423,7 +430,7 @@ async def _copy_data_item(  # noqa: C901
             .with_for_update()
         )
         if source_item is None:
-            raise UnmetPreconditionForOperation("No data item found for copying")
+            raise UnmetPreconditionForOperation("No READY data item found for copying")
         active_migration_id = await session.scalar(
             select(Migration.migration_id)
             .where(
@@ -478,6 +485,8 @@ async def _copy_data_item(  # noqa: C901
         destination_path = path or source_item.uri
         if not destination_path:
             raise UnmetPreconditionForOperation("Data item has no URI to copy")
+
+        # Check for overlapping migrations and acquire advisory lock for destination storage
         lock_key = int.from_bytes(destination_storage_row.storage_id.bytes[:8], "big", signed=True)
         await session.execute(select(func.pg_advisory_xact_lock(lock_key)))
         reserved_paths = (
