@@ -1,6 +1,6 @@
 # Version History
 
-## Development
+## 2.5.0
 
 * Added Tango documentation.
 * The Tango device reads all the storage endpoints in the database.
