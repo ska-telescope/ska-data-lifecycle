@@ -1,5 +1,9 @@
 # Version History
 
+## 2.5.1
+
+* Addressed more high vulnerabilities, by upgrading starlette and cryptography.
+
 ## 2.5.0
 
 * Added Tango documentation.
