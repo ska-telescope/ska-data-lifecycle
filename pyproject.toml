@@ -43,7 +43,7 @@ inflect = "^7.0.0"
 ipython = "^8.20.0"
 typer = ">=0.12.5,<1.0"
 rich = "^13.0"
-fastapi = "^0.111.0"
+fastapi = ">=0.111.0,<1.0.0"
 overrides = "^7.7.0"
 docstring-parser = "^0.16"
 pyjwt = "^2.9"
@@ -57,6 +57,7 @@ numpy = [
 ]
 pytango = "^10.3.1" # 10.x supports numpy 2.x
 ska-control-model = ">=1.4.0"
+uvicorn = "*"
 
 [tool.poetry.group.test.dependencies]
 black = "^23.3.0"
