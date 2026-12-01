@@ -70,6 +70,7 @@ class _WorkerLease:
 
     @classmethod
     async def acquire(cls, engine, worker_id: str) -> "_WorkerLease":
+        """Acquire the worker's PostgreSQL advisory lock."""
         lock_id = cls._key_for_worker(worker_id)
         connection = await engine.connect()
         try:
@@ -170,6 +171,24 @@ def _remote_retry_enabled(source_config: dict, destination_config: dict) -> bool
     )
 
 
+def _validate_publication_paths(
+    rclone: RcloneRPCClient, destination_fs: str, destination_path: str, staging_path: str
+) -> None:
+    """Require an existing stage and an absent destination before publication."""
+    stage_info = rclone.rpc("operations/stat", fs=destination_fs, remote=staging_path.lstrip("/"))
+    if "item" not in stage_info:
+        raise ValueError("Rclone returned an invalid staging stat response")
+    if stage_info["item"] is None:
+        raise ValueError("Migration staging data is missing; publication requires reconciliation")
+    destination_info = rclone.rpc(
+        "operations/stat", fs=destination_fs, remote=destination_path.lstrip("/")
+    )
+    if "item" not in destination_info:
+        raise ValueError("Rclone returned an invalid destination stat response")
+    if destination_info["item"] is not None:
+        raise ValueError("Destination already exists; refusing to overwrite it")
+
+
 # pylint: disable=too-many-arguments,too-many-positional-arguments
 def _publish_staged(
     rclone: RcloneRPCClient,
@@ -190,18 +209,7 @@ def _publish_staged(
         "config/create",
         **_copy_backend_config(destination_config, preserve_empty_dirs=is_container),
     )
-    stage_info = rclone.rpc("operations/stat", fs=destination_fs, remote=staging_path.lstrip("/"))
-    if "item" not in stage_info:
-        raise ValueError("Rclone returned an invalid staging stat response")
-    if stage_info["item"] is None:
-        raise ValueError("Migration staging data is missing; publication requires reconciliation")
-    destination_info = rclone.rpc(
-        "operations/stat", fs=destination_fs, remote=destination_path.lstrip("/")
-    )
-    if "item" not in destination_info:
-        raise ValueError("Rclone returned an invalid destination stat response")
-    if destination_info["item"] is not None:
-        raise ValueError("Destination already exists; refusing to overwrite it")
+    _validate_publication_paths(rclone, destination_fs, destination_path, staging_path)
 
     parameters: dict[str, Any]
     if is_container:
@@ -542,7 +550,7 @@ async def _validated_source_snapshot(
     return items, edges
 
 
-def _verify_staging_tree(  # pylint: disable=too-many-branches
+def _verify_staging_tree(
     rclone: RcloneRPCClient,
     destination_config: dict,
     storage_root: str,
@@ -628,7 +636,7 @@ def _remote_child_directories(
     return children
 
 
-def _verify_remote_tree(  # pylint: disable=too-many-branches
+def _verify_remote_tree(
     rclone: RcloneRPCClient,
     destination_config: dict,
     storage_root: str,
@@ -1104,7 +1112,7 @@ async def _verify_publication(
     )
 
 
-async def _finish_migration(  # pylint: disable=too-many-branches,too-many-statements
+async def _finish_migration(  # pylint: disable=too-many-statements
     session: AsyncSession,
     migration: Migration,
     rclone: Rclone,
@@ -1315,10 +1323,12 @@ async def _recover_owned_migrations(session_factory, rclone: Rclone, worker_id: 
                     and status.get("success") is True
                     and status.get("reconciliation_required") is not True
                     and isinstance(worker_state, dict)
-                    and worker_state.get("publication_pending") is True
-                    and worker_state.get("publication_receipt") is None
                 ):
-                    continue
+                    if (
+                        worker_state.get("publication_pending") is True
+                        and worker_state.get("publication_receipt") is None
+                    ):
+                        continue
                 if migration.execution_id is not None:
                     status["previous_execution_id"] = str(migration.execution_id)
                     migration.execution_id = uuid.uuid4()
@@ -1806,7 +1816,7 @@ async def _queued_source_item(
     return source_item
 
 
-async def _dispatch_queued_migration(  # pylint: disable=too-many-branches,too-many-statements
+async def _dispatch_queued_migration(
     session: AsyncSession,
     migration: Migration,
     rclone: Rclone,

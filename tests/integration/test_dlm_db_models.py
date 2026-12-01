@@ -1,3 +1,5 @@
+# pylint: disable=too-many-lines
+
 """Unit tests for DLM SQLAlchemy models."""
 
 # pylint: disable=protected-access
@@ -313,7 +315,7 @@ async def test_failed_migration_reservation_rolls_back_with_outbox(engine, monke
 @pytest.mark.integration_test
 @pytest.mark.asyncio
 async def test_worker_advisory_lease_tracks_postgres_owner_liveness(engine):
-    """PostgreSQL session locks distinguish active worker owners from removed ones."""
+    """Verify PostgreSQL session locks distinguish active owners from removed ones."""
     worker_id = f"lease-test-{uuid.uuid4()}"
     lease = await rclone_worker._WorkerLease.acquire(engine, worker_id)
     try:
@@ -472,11 +474,9 @@ async def test_local_publication_recovers_after_database_rollback(
         async with factory() as db_session:
             migration = await db_session.get(Migration, migration_id)
             assert migration.complete is False
-            assert (
-                migration.job_status["_dlm_worker"]["publication_receipt"]["stage_identity"][
+            assert migration.job_status["_dlm_worker"]["publication_receipt"]["stage_identity"][
                 "inode"
-                ]
-            )
+            ]
 
         if failure == "replacement":
             other = tmp_path / "unrelated"

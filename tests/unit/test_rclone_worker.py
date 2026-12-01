@@ -1,6 +1,8 @@
+# pylint: disable=too-many-lines
+
 """Tests for Rclone migration-worker helpers."""
 
-# pylint: disable=protected-access,too-many-lines
+# pylint: disable=protected-access
 
 import os
 import time
@@ -382,9 +384,7 @@ def test_real_rclone_stages_and_publishes_file(tmp_path):
         )
         deadline = time.monotonic() + 30
         while True:
-            status, _ = _poll_rclone_job(
-                rclone, publication_job_id, publication_execution_id
-            )
+            status, _ = _poll_rclone_job(rclone, publication_job_id, publication_execution_id)
             if status["finished"]:
                 assert status["success"] is True
                 break
@@ -1121,6 +1121,39 @@ async def test_recovery_quarantines_opted_in_s3_migration():
 
 
 @pytest.mark.asyncio
+async def test_recovery_quarantines_malformed_worker_state():
+    """Malformed worker metadata is quarantined instead of crashing recovery."""
+    migration = SimpleNamespace(
+        migration_id=1,
+        complete=False,
+        host_id="worker-1",
+        job_id=27,
+        execution_id=uuid.uuid4(),
+        job_status={"finished": True, "success": True, "_dlm_worker": []},
+    )
+
+    class Session:
+        """Return the migration with malformed worker metadata."""
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        def begin(self):
+            """Start a fake recovery transaction."""
+            return _Transaction()
+
+        async def scalars(self, _statement):
+            """Return the malformed migration."""
+            return SimpleNamespace(all=lambda: [migration])
+
+    assert await _recover_owned_migrations(Session, object(), "worker-1") == 1
+    assert migration.job_status["reconciliation_required"] is True
+
+
+@pytest.mark.asyncio
 async def test_recovery_preserves_execution_id_for_committed_publication_receipt():
     """A committed receipt can resume identity verification after a worker restart."""
     execution_id = uuid.uuid4()
@@ -1164,9 +1197,10 @@ async def test_recovery_preserves_execution_id_for_committed_publication_receipt
     assert await _recover_owned_migrations(Session, object(), "worker-1") == 1
     assert migration.execution_id == execution_id
     assert migration.job_status["_dlm_worker"]["publication_recovery_pending"] is True
-    assert migration.job_status["_dlm_worker"]["publication_receipt"] == worker_state[
-        "publication_receipt"
-    ]
+    assert (
+        migration.job_status["_dlm_worker"]["publication_receipt"]
+        == worker_state["publication_receipt"]
+    )
 
 
 @pytest.mark.asyncio
@@ -1214,9 +1248,11 @@ async def test_recovery_verifies_started_publication_without_rotating_execution_
             return False
 
         def begin(self):
+            """Start a fake transaction."""
             return _Transaction()
 
         async def scalars(self, _statement):
+            """Return the committed migration."""
             return SimpleNamespace(all=lambda: [migration])
 
     assert await _recover_owned_migrations(Session, object(), "worker-1") == 1
@@ -1320,16 +1356,18 @@ async def test_cleanup_removes_owned_staging_container_only(monkeypatch):
     )
     calls = []
 
-    class Session:
+    class Session:  # pylint: disable=too-few-public-methods
         """Return the destination storage row."""
 
         async def scalar(self, _statement):
+            """Return the destination storage."""
             return storage
 
-    class Rclone:
+    class Rclone:  # pylint: disable=too-few-public-methods
         """Record backend operations and report an existing staged tree."""
 
         def rpc(self, method, **parameters):
+            """Record a remote call and report the existing stage."""
             calls.append((method, parameters))
             if method == "operations/stat":
                 return {"item": {"IsDir": True}}
@@ -1348,10 +1386,7 @@ async def test_cleanup_removes_owned_staging_container_only(monkeypatch):
     ]
     assert calls[1][1]["remote"] == f"archive{staging_path}"
     assert calls[2][1]["remote"] == f"archive{staging_path}"
-    assert all(
-        parameters.get("remote") != f"archive{destination_path}"
-        for _, parameters in calls
-    )
+    assert all(parameters.get("remote") != f"archive{destination_path}" for _, parameters in calls)
     assert "staging_cleanup_required" not in migration.job_status
 
 
@@ -1466,9 +1501,11 @@ async def test_expired_rclone_job_is_reconciled_and_emits_outbox_event(monkeypat
             return False
 
         def begin(self):
+            """Start a fake transaction."""
             return _Transaction()
 
         async def scalar(self, _statement):
+            """Return the selected migration."""
             return migration
 
     async def record_event(**kwargs):
@@ -1513,13 +1550,18 @@ async def test_removed_worker_jobs_are_quarantined_without_polling(owner_live, m
             return False
 
         def begin(self):
+            """Start a fake transaction."""
             return _Transaction()
 
         async def scalars(self, _statement):
+            """Return the migration selected for owner-liveness checks."""
             return SimpleNamespace(all=lambda: [migration])
 
-    class Lease:
+    class Lease:  # pylint: disable=too-few-public-methods
+        """Report whether the previous worker still owns its lease."""
+
         async def owner_is_live(self, _worker_id):
+            """Return the selected owner-liveness state."""
             return owner_live
 
     async def record_event(**kwargs):
@@ -1528,9 +1570,7 @@ async def test_removed_worker_jobs_are_quarantined_without_polling(owner_live, m
     monkeypatch.setattr(rclone_worker, "add_outbox_event", record_event)
     monkeypatch.setattr(rclone_worker, "_migration_to_dict", lambda item: dict(item.job_status))
 
-    count = await rclone_worker._reconcile_orphaned_migrations(
-        Session, Lease(), "worker-2"
-    )
+    count = await rclone_worker._reconcile_orphaned_migrations(Session, Lease(), "worker-2")
 
     assert count == (0 if owner_live else 1)
     assert bool(migration.job_status.get("reconciliation_required")) is (not owner_live)

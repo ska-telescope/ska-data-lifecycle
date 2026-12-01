@@ -118,10 +118,11 @@ async def test_publication_receipt_is_prepared_before_any_move(monkeypatch):
     config = SimpleNamespace(config={"name": "destination", "type": "s3", "parameters": {}})
     calls = []
 
-    class Rclone:
+    class Rclone:  # pylint: disable=too-few-public-methods
         """Return an absent final destination and record RPCs."""
 
         def rpc(self, method, **parameters):
+            """Record the call and report an absent destination."""
             calls.append((method, parameters))
             return {"item": None} if method == "operations/stat" else {}
 
@@ -159,7 +160,9 @@ async def test_publication_receipt_is_prepared_before_any_move(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_publication_claim_submits_move_asynchronously(monkeypatch):
+async def test_publication_claim_submits_move_asynchronously(  # pylint: disable=too-many-locals
+    monkeypatch,
+):
     """A committed publication claim launches an Rclone job instead of blocking."""
     source_uid = uuid.uuid4()
     destination_uid = uuid.uuid4()
@@ -197,10 +200,11 @@ async def test_publication_claim_submits_move_asynchronously(monkeypatch):
     storage = SimpleNamespace(root_directory="/")
     config = SimpleNamespace(config={"name": "destination", "type": "sftp", "parameters": {}})
 
-    class Session:
+    class Session:  # pylint: disable=too-few-public-methods
         """Return destination storage for a publication claim."""
 
         async def scalar(self, _statement):
+            """Return destination storage for the claim."""
             return storage
 
     class PublicationSession:
@@ -213,9 +217,11 @@ async def test_publication_claim_submits_move_asynchronously(monkeypatch):
             return False
 
         def begin(self):
+            """Start a fake transaction."""
             return _Transaction()
 
         async def scalar(self, _statement):
+            """Return the migration with its committed claim."""
             return migration
 
     async def load_destination_config(*_args):
@@ -338,7 +344,9 @@ async def test_publication_error_requires_reconciliation(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_committed_publication_receipt_verifies_payload_before_creating_tree(monkeypatch):
+async def test_committed_publication_receipt_verifies_payload_before_creating_tree(  # pylint: disable=too-many-locals
+    monkeypatch,
+):
     """A receipt can finalize an already moved payload without moving it again."""
     source = DataItem(UID=uuid.uuid4(), uri="/source", item_type="container")
     destination_uid = uuid.uuid4()
