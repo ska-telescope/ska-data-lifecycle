@@ -13,11 +13,14 @@ SCRIPT = Path(__file__).parents[1] / "ensure-rclone-ssh-key.sh"
 CHART = Path(__file__).parents[2] / "charts" / "ska-dlm"
 
 
-def _run_bootstrap(key_dir: Path, fake_bin: Path) -> subprocess.CompletedProcess:
+def _run_bootstrap(
+    key_dir: Path, fake_bin: Path, *, partial_generation_failure: bool = False
+) -> subprocess.CompletedProcess:
     environment = {
         **os.environ,
         "PATH": f"{fake_bin}:{os.environ['PATH']}",
         "SSH_KEYGEN_CALLS": str(fake_bin / "calls"),
+        "SSH_KEYGEN_PARTIAL_FAILURE": str(partial_generation_failure).lower(),
     }
     return subprocess.run(
         ["sh", str(SCRIPT), str(key_dir)],
@@ -40,6 +43,7 @@ def _fake_ssh_keygen(fake_bin: Path) -> None:
         "  shift\n"
         "done\n"
         'printf private > "$key_file"\n'
+        'if [ "$SSH_KEYGEN_PARTIAL_FAILURE" = "true" ]; then exit 1; fi\n'
         'printf "ssh-rsa fakekey generated" > "$key_file.pub"\n',
         encoding="utf-8",
     )
@@ -60,6 +64,7 @@ def test_bootstrap_generates_a_missing_pair(tmp_path):
     assert stat.S_IMODE((key_dir / "id_rsa").stat().st_mode) == 0o600
     assert stat.S_IMODE((key_dir / "id_rsa.pub").stat().st_mode) == 0o644
     assert (fake_bin / "calls").read_text(encoding="utf-8") == "called\ncalled\n"
+    assert (key_dir / ".generated-key-pair").is_dir()
 
 
 def test_bootstrap_leaves_an_existing_pair_unchanged(tmp_path):
@@ -148,6 +153,28 @@ def test_bootstrap_fails_on_an_incomplete_pair_without_overwriting(tmp_path):
     assert "Incomplete SSH key pair" in result.stderr
     assert (key_dir / "id_rsa").read_text(encoding="utf-8") == "partial-private"
     assert not (fake_bin / "calls").exists()
+
+
+def test_bootstrap_retries_after_generation_leaves_only_staged_private_key(tmp_path):
+    """A failed ssh-keygen attempt leaves no final partial key and can be retried."""
+    fake_bin = tmp_path / "bin"
+    _fake_ssh_keygen(fake_bin)
+    key_dir = tmp_path / "keys"
+
+    failed_result = _run_bootstrap(key_dir, fake_bin, partial_generation_failure=True)
+
+    assert failed_result.returncode != 0
+    assert not (key_dir / "id_rsa").exists()
+    assert not (key_dir / "id_rsa.pub").exists()
+    assert not (key_dir / ".generated-key-pair").exists()
+    assert not list(key_dir.iterdir())
+
+    result = _run_bootstrap(key_dir, fake_bin)
+
+    assert result.returncode == 0
+    assert (key_dir / "id_rsa").read_text(encoding="utf-8") == "private"
+    assert (key_dir / "id_rsa.pub").read_text(encoding="utf-8") == "ssh-rsa fakekey generated"
+    assert (fake_bin / "calls").read_text(encoding="utf-8") == "called\ncalled\ncalled\n"
 
 
 @pytest.mark.parametrize(

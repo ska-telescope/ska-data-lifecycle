@@ -240,6 +240,13 @@ def test_publication_moves_staged_data_when_destination_absent(backend, item_typ
     ]
     assert stat_remotes == ["destination/file.staging", "destination/file"]
     assert "operations/hashsum" not in methods
+    move_call = next(
+        call
+        for call in rclone.rpc.call_args_list
+        if call.args[0] == ("sync/move" if item_type == "container" else "operations/movefile")
+    )
+    if item_type == "container":
+        assert move_call.kwargs["_config"] == {"CreateEmptySrcDirs": True}
 
 
 @pytest.mark.parametrize(
@@ -527,7 +534,7 @@ def test_copy_request_builds_container_rpc():
     assert parameters == {
         "srcFs": "source:////source/container",
         "dstFs": "destination://destination/container",
-        "_config": {"NoCheckDest": True},
+        "_config": {"NoCheckDest": True, "CreateEmptySrcDirs": True},
     }
 
 
@@ -665,6 +672,35 @@ async def test_destination_tree_preserves_existing_file_checksums(monkeypatch):
         ("/destination", "root", "md5"),
         ("/destination/file", "child", "sha256"),
     }
+
+
+@pytest.mark.asyncio
+async def test_destination_edges_are_inserted_in_bounded_batches():
+    """Large snapshots stay below PostgreSQL's bind-parameter limit."""
+    source_uids = [uuid.uuid4() for _ in range(40_001)]
+    uid_mapping = {source_uid: uuid.uuid4() for source_uid in source_uids}
+    edges = list(zip(source_uids[:-1], source_uids[1:]))
+    statements = []
+
+    class Session:  # pylint: disable=too-few-public-methods
+        """Capture each bounded relationship insert."""
+
+        async def execute(self, statement):
+            """Record the generated statement."""
+            statements.append(statement)
+
+    await rclone_worker._insert_destination_edges(Session(), uid_mapping, edges)
+
+    assert len(statements) == 4
+    parameter_counts = [
+        len(statement.compile(dialect=postgresql.dialect()).params) for statement in statements
+    ]
+    assert parameter_counts == [20_000, 20_000, 20_000, 20_000]
+    assert all(
+        "ON CONFLICT ON CONSTRAINT uq_data_item_children_parent_child DO NOTHING"
+        in str(statement.compile(dialect=postgresql.dialect()))
+        for statement in statements
+    )
 
 
 @pytest.mark.parametrize(
@@ -1006,6 +1042,105 @@ async def test_recovery_quarantines_opted_in_s3_migration():
 
 
 @pytest.mark.asyncio
+async def test_recovery_preserves_execution_id_for_committed_publication_receipt():
+    """A committed receipt can resume identity verification after a worker restart."""
+    execution_id = uuid.uuid4()
+    worker_state = {
+        "publication_pending": True,
+        "staging_path": "/destination/file.stage",
+        "publication_receipt": {
+            "execution_id": str(execution_id),
+            "destination_path": "/destination/file",
+            "staging_path": "/destination/file.stage",
+            "identity": {"device": 1, "inode": 2, "size": 3, "mtime_ns": 4, "ctime_ns": 5},
+        },
+    }
+    migration = SimpleNamespace(
+        migration_id=1,
+        complete=False,
+        host_id="worker-1",
+        job_id=27,
+        execution_id=execution_id,
+        destination_path="/destination/file",
+        job_status={"finished": True, "success": True, "_dlm_worker": worker_state},
+    )
+
+    class Session:
+        """Return the committed migration for startup recovery."""
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        def begin(self):
+            """Provide the recovery transaction."""
+            return _Transaction()
+
+        async def scalars(self, _statement):
+            """Return the migration being recovered."""
+            return SimpleNamespace(all=lambda: [migration])
+
+    assert await _recover_owned_migrations(Session, object(), "worker-1") == 1
+    assert migration.execution_id == execution_id
+    assert migration.job_status == {
+        "finished": True,
+        "success": True,
+        "_dlm_worker": worker_state,
+    }
+
+
+@pytest.mark.asyncio
+async def test_recovery_quarantines_receipt_for_a_different_execution():
+    """A receipt that does not match the claimed execution remains quarantined."""
+    execution_id = uuid.uuid4()
+    migration = SimpleNamespace(
+        migration_id=1,
+        complete=False,
+        host_id="worker-1",
+        job_id=27,
+        execution_id=execution_id,
+        job_status={
+            "finished": True,
+            "success": True,
+            "_dlm_worker": {
+                "publication_pending": True,
+                "staging_path": "/destination/file.stage",
+                "publication_receipt": {
+                    "execution_id": str(uuid.uuid4()),
+                    "destination_path": "/destination/file",
+                    "staging_path": "/destination/file.stage",
+                    "identity": {"device": 1, "inode": 2, "size": 3},
+                },
+            },
+        },
+    )
+
+    class Session:
+        """Return the migration with an invalid receipt."""
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        def begin(self):
+            """Provide the recovery transaction."""
+            return _Transaction()
+
+        async def scalars(self, _statement):
+            """Return the migration being recovered."""
+            return SimpleNamespace(all=lambda: [migration])
+
+    assert await _recover_owned_migrations(Session, object(), "worker-1") == 1
+    assert migration.execution_id != execution_id
+    assert migration.job_status["reconciliation_required"] is True
+    assert migration.job_status["previous_execution_id"] == str(execution_id)
+
+
+@pytest.mark.asyncio
 async def test_cleanup_keeps_unowned_destination_and_reserved_row():
     """A failure cannot delete pre-existing destination data or the reserved UID."""
     migration = SimpleNamespace(
@@ -1067,6 +1202,8 @@ async def test_legacy_job_fails_with_outbox_without_touching_payload(monkeypatch
     assert migration.destination_uid == destination_uid
     assert len(events) == 1
     assert events[0]["event_type"] == "dlm.migration.update"
+    assert not await _dispatch_migration(Session, 1, object(), "worker-1")
+    assert len(events) == 1
 
 
 @pytest.mark.asyncio
@@ -1159,6 +1296,15 @@ async def test_migration_ids_selects_next_batch_from_database():
                         "status": '{"finished":false}',
                     }
                     for migration_id in range(1, 53)
+                ]
+                + [
+                    {
+                        "id": 53,
+                        "job": 53,
+                        "execution": None,
+                        "host": None,
+                        "status": '{"reconciliation_required":true}',
+                    }
                 ],
             )
         factory = async_sessionmaker(engine, expire_on_commit=False)

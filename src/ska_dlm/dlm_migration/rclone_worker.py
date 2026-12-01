@@ -38,6 +38,7 @@ from .dlm_migration_requests import _migration_to_dict, _storage_remote_path
 
 logger = logging.getLogger(__name__)
 _BATCH_SIZE = 50
+_EDGE_INSERT_BATCH_SIZE = 10_000
 _MAX_COPY_ATTEMPTS = 5
 _RETRY_BASE_SECONDS = 10
 _RETRY_MAX_SECONDS = 300
@@ -125,6 +126,7 @@ def _publish_staged(
             "sync/move",
             srcFs=f"{destination_fs}{staging_path}",
             dstFs=f"{destination_fs}{destination_path}",
+            _config={"CreateEmptySrcDirs": True},
         )
     else:
         rclone.rpc(
@@ -236,7 +238,7 @@ def _copy_request(
         return "sync/copy", {
             "srcFs": f"{src_fs}{src_root_dir}/{src_remote}",
             "dstFs": f"{dst_fs}{dest_abs_path}",
-            "_config": {"NoCheckDest": True},
+            "_config": {"NoCheckDest": True, "CreateEmptySrcDirs": True},
         }
     return "operations/copyfile", {
         "srcFs": f"{src_fs}{src_root_dir}",
@@ -584,7 +586,17 @@ async def _create_destination_tree(
             session.add(DataItem(**copy_values))
     await session.flush()
 
-    if edges:
+    await _insert_destination_edges(session, uid_mapping, edges)
+
+
+async def _insert_destination_edges(
+    session: AsyncSession,
+    uid_mapping: dict[uuid.UUID, uuid.UUID],
+    edges: list[tuple[uuid.UUID, uuid.UUID]],
+) -> None:
+    """Insert destination edges in bounded statements within the active transaction."""
+    for offset in range(0, len(edges), _EDGE_INSERT_BATCH_SIZE):
+        batch = edges[offset : offset + _EDGE_INSERT_BATCH_SIZE]
         await session.execute(
             pg_insert(DataItemChildren)
             .values(
@@ -593,7 +605,7 @@ async def _create_destination_tree(
                         "parent_data_item_uid": uid_mapping[parent_uid],
                         "data_item_uid": uid_mapping[child_uid],
                     }
-                    for parent_uid, child_uid in edges
+                    for parent_uid, child_uid in batch
                 ]
             )
             .on_conflict_do_nothing(constraint="uq_data_item_children_parent_child")
@@ -864,6 +876,7 @@ async def _migration_ids(session_factory, worker_id: str, after_id: int = 0) -> 
             select(Migration.migration_id)
             .where(Migration.complete.is_(False))
             .where(Migration.migration_id > after_id)
+            .where(Migration.job_status["reconciliation_required"].as_boolean().is_not(True))
             .where(
                 or_(
                     and_(
@@ -873,7 +886,6 @@ async def _migration_ids(session_factory, worker_id: str, after_id: int = 0) -> 
                     and_(
                         Migration.job_id.is_not(None),
                         Migration.host_id == worker_id,
-                        Migration.job_status["reconciliation_required"].as_boolean().is_not(True),
                     ),
                     and_(
                         Migration.job_id.is_not(None),
@@ -888,8 +900,29 @@ async def _migration_ids(session_factory, worker_id: str, after_id: int = 0) -> 
         return list(result.all())
 
 
+def _has_matching_publication_receipt(migration: Migration, status: dict) -> bool:
+    """Identify a successful, committed receipt eligible for file-identity verification."""
+    worker_state = status.get("_dlm_worker")
+    receipt = worker_state.get("publication_receipt") if isinstance(worker_state, dict) else None
+    if not isinstance(worker_state, dict) or not isinstance(receipt, dict):
+        return False
+    return (
+        status.get("finished") is True
+        and status.get("success") is True
+        and status.get("reconciliation_required") is not True
+        and migration.job_id is not None
+        and migration.execution_id is not None
+        and worker_state.get("publication_pending") is True
+        and isinstance(worker_state.get("staging_path"), str)
+        and receipt.get("execution_id") == str(migration.execution_id)
+        and receipt.get("staging_path") == worker_state["staging_path"]
+        and isinstance(receipt.get("destination_path"), str)
+        and isinstance(receipt.get("identity"), dict)
+    )
+
+
 async def _recover_owned_migrations(session_factory, rclone: Rclone, worker_id: str) -> int:
-    """Quarantine jobs whose previous worker may still be operating."""
+    """Recover completed publications and quarantine jobs whose previous worker may operate."""
     del rclone
     async with session_factory() as session:
         async with session.begin():
@@ -906,6 +939,8 @@ async def _recover_owned_migrations(session_factory, rclone: Rclone, worker_id: 
             ).all()
             for migration in migrations:
                 status = dict(migration.job_status or {})
+                if _has_matching_publication_receipt(migration, status):
+                    continue
                 if migration.execution_id is not None:
                     status["previous_execution_id"] = str(migration.execution_id)
                     migration.execution_id = uuid.uuid4()
@@ -1111,6 +1146,7 @@ async def _dispatch_migration(
                 .where(
                     Migration.migration_id == migration_id,
                     Migration.complete.is_(False),
+                    Migration.job_status["reconciliation_required"].as_boolean().is_not(True),
                     or_(
                         and_(
                             Migration.job_id.is_(None),
@@ -1132,6 +1168,9 @@ async def _dispatch_migration(
             if migration is None:
                 return False
 
+            if (migration.job_status or {}).get("reconciliation_required"):
+                return False
+
             if migration.job_id is not None and migration.host_id is None:
                 migration.job_status = {
                     **(migration.job_status or {}),
@@ -1147,9 +1186,6 @@ async def _dispatch_migration(
                     payload=_migration_to_dict(migration),
                 )
                 return True
-
-            if (migration.job_status or {}).get("reconciliation_required"):
-                return False
 
             if migration.job_id is not None:
                 active_result = await _dispatch_active_job(
