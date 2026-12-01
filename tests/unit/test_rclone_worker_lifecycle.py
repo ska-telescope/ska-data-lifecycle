@@ -131,9 +131,7 @@ async def test_publication_receipt_is_prepared_before_any_move(monkeypatch):
     monkeypatch.setattr(rclone_worker, "_verify_staging_tree", verify)
     worker_state = {
         "publication_pending": True,
-        "staging_path": rclone_worker._migration_stage_path(
-            "/destination", destination_uid
-        ),
+        "staging_path": rclone_worker._migration_stage_path("/destination", destination_uid),
     }
     status = {"finished": True, "success": True, "_dlm_worker": worker_state}
 
@@ -239,7 +237,8 @@ async def test_publication_claim_submits_move_asynchronously(monkeypatch):
         None,
         migration.job_status["_dlm_worker"],
     )
-    assert isinstance(claim, rclone_worker._PublicationSubmission)
+    assert isinstance(claim, rclone_worker._JobSubmission)
+    assert claim.kind == "publication"
     worker_state = migration.job_status["_dlm_worker"]
     assert worker_state["publication_submission_pending"] is True
     assert claim.arguments[-1] == str(claim.execution_id)
@@ -247,13 +246,12 @@ async def test_publication_claim_submits_move_asynchronously(monkeypatch):
     def session_factory():
         return PublicationSession()
 
-    await rclone_worker._submit_claimed_publication(
+    await rclone_worker._submit_claimed_job(
         session_factory,
         migration.migration_id,
         object(),
         "worker-1",
-        claim.execution_id,
-        claim.arguments,
+        claim,
     )
 
     assert migration.job_status["_dlm_worker"]["publication_job_id"] == 42

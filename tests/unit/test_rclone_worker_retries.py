@@ -65,7 +65,9 @@ async def test_remote_retry_reuses_staging_path(monkeypatch):
         Session(), migration, object(), "worker-1", worker_state
     )
     assert submission is not None
-    execution_id, copy_arguments = submission
+    assert submission.kind == "copy"
+    execution_id = submission.execution_id
+    copy_arguments = submission.arguments
     assert copy_arguments[6] == "/destination/file.staging"
     assert migration.job_id is None
     assert migration.execution_id == execution_id

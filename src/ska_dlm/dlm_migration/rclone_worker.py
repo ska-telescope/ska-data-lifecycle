@@ -13,11 +13,11 @@ import stat
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from sqlalchemy import and_, delete, literal, or_, select, text
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import aliased, sessionmaker
@@ -47,9 +47,10 @@ _RETRY_MAX_SECONDS = 300
 
 
 @dataclass(frozen=True)
-class _PublicationSubmission:
-    """A committed claim for an asynchronous staged-payload publication."""
+class _JobSubmission:
+    """A committed claim for an asynchronous copy or publication job."""
 
+    kind: Literal["copy", "publication"]
     execution_id: uuid.UUID
     arguments: tuple[Any, ...]
 
@@ -118,6 +119,15 @@ class RcloneRPCClient(Protocol):  # pylint: disable=too-few-public-methods
     def rpc(self, method: str, **parameters: Any) -> dict[str, Any]:
         """Invoke an Rclone remote-control method."""
         ...  # pylint: disable=unnecessary-ellipsis
+
+
+async def _emit_migration_update(session: AsyncSession, migration: Migration) -> None:
+    """Persist the standard migration-update outbox event."""
+    await add_outbox_event(
+        session=session,
+        event_type="dlm.migration.update",
+        payload=_migration_to_dict(migration),
+    )
 
 
 def _migration_database_url() -> str:
@@ -225,7 +235,7 @@ async def _prepare_remote_retry(
     rclone: Rclone,
     worker_id: str,
     worker_state: dict,
-) -> tuple[uuid.UUID, tuple[Any, ...]] | None:
+) -> _JobSubmission | None:
     """Prepare a durable claim for an S3 or SFTP retry."""
     del rclone
     source_item = await _lock_source_item(session, migration)
@@ -289,7 +299,7 @@ async def _prepare_remote_retry(
             migration.migration_id,
             worker_state["retry_count"] + 1,
         )
-        return execution_id, copy_arguments
+        return _JobSubmission("copy", execution_id, copy_arguments)
     except (OSError, RcloneException, RuntimeError, TypeError, ValueError) as exc:
         logger.exception("Unable to safely retry remote migration %s", migration.migration_id)
         migration.job_id = None
@@ -541,7 +551,9 @@ def _verify_staging_tree(  # pylint: disable=too-many-branches
     root_uid: uuid.UUID,
 ) -> None:
     """Check staged paths and types against the copied snapshot without reading payloads."""
-    _verify_remote_tree(rclone, destination_config, storage_root, staging_uri, source_items, root_uid)
+    _verify_remote_tree(
+        rclone, destination_config, storage_root, staging_uri, source_items, root_uid
+    )
 
 
 def _verify_remote_tree(  # pylint: disable=too-many-branches
@@ -797,9 +809,7 @@ async def _cleanup_partial_destination(
         or status.get("reconciliation_required") is True
         or worker_state.get("publication_receipt") is not None
     ):
-        error = (
-            "Staging data was retained because ownership or publication state is uncertain."
-        )
+        error = "Staging data was retained because ownership or publication state is uncertain."
         status.update(
             staging_cleanup_required=True,
             staging_cleanup_path=staging_path,
@@ -842,9 +852,7 @@ async def _cleanup_partial_destination(
             if worker_state.get("item_type") == "container"
             else "operations/deletefile"
         )
-        await asyncio.to_thread(
-            rclone.rpc, method, fs=_rclone_backend(config), remote=remote_path
-        )
+        await asyncio.to_thread(rclone.rpc, method, fs=_rclone_backend(config), remote=remote_path)
         logger.info(
             "Removed migration-owned staging data for migration %s at %s",
             migration.migration_id,
@@ -1040,11 +1048,7 @@ async def _finish_migration(  # pylint: disable=too-many-branches,too-many-state
                     destination_config_row,
                     worker_state,
                 )
-                await add_outbox_event(
-                    session=session,
-                    event_type="dlm.migration.update",
-                    payload=_migration_to_dict(migration),
-                )
+                await _emit_migration_update(session, migration)
                 return
             if not isinstance(receipt, dict) or not _validate_publication_receipt(
                 receipt, migration, source_item, destination_path, staging_path
@@ -1133,11 +1137,7 @@ async def _finish_migration(  # pylint: disable=too-many-branches,too-many-state
                 MigrationSnapshotItem.migration_id == migration.migration_id
             )
         )
-    await add_outbox_event(
-        session=session,
-        event_type="dlm.migration.update",
-        payload=_migration_to_dict(migration),
-    )
+    await _emit_migration_update(session, migration)
 
 
 async def _migration_ids(session_factory, worker_id: str, after_id: int = 0) -> list[int]:
@@ -1253,7 +1253,9 @@ async def _recover_owned_migrations(session_factory, rclone: Rclone, worker_id: 
             return len(migrations)
 
 
-async def _reconcile_orphaned_migrations(session_factory, lease: _WorkerLease, worker_id: str) -> int:
+async def _reconcile_orphaned_migrations(
+    session_factory, lease: _WorkerLease, worker_id: str
+) -> int:
     """Quarantine jobs whose owning worker no longer holds its PostgreSQL lease."""
     async with session_factory() as session:
         async with session.begin():
@@ -1288,11 +1290,7 @@ async def _reconcile_orphaned_migrations(session_factory, lease: _WorkerLease, w
                     ),
                 )
                 migration.job_status = status
-                await add_outbox_event(
-                    session=session,
-                    event_type="dlm.migration.update",
-                    payload=_migration_to_dict(migration),
-                )
+                await _emit_migration_update(session, migration)
                 reconciled += 1
             return reconciled
 
@@ -1307,7 +1305,7 @@ async def _handle_remote_failure(
     status_json: dict,
     stats_json: dict | None,
     worker_state: dict,
-) -> bool | tuple[uuid.UUID, tuple[Any, ...]]:
+) -> bool | _JobSubmission:
     """Classify a finished remote failure and either schedule or finish it."""
     retry_count = worker_state.get("retry_count", 0)
     if retry_count >= _MAX_COPY_ATTEMPTS - 1:
@@ -1328,11 +1326,7 @@ async def _handle_remote_failure(
         }
         migration.job_status = status_json
         logger.error("Migration %s has an unclassified remote failure", migration_id)
-        await add_outbox_event(
-            session=session,
-            event_type="dlm.migration.update",
-            payload=_migration_to_dict(migration),
-        )
+        await _emit_migration_update(session, migration)
         return True
     elif stats_json.get("fatalError") is True or (
         stats_json["retryError"] is False
@@ -1363,11 +1357,7 @@ async def _handle_remote_failure(
             }
             migration.job_status = status_json
             logger.error("Migration %s has an invalid retry deadline", migration_id)
-            await add_outbox_event(
-                session=session,
-                event_type="dlm.migration.update",
-                payload=_migration_to_dict(migration),
-            )
+            await _emit_migration_update(session, migration)
             return True
         if datetime.now(timezone.utc) < retry_time:
             status_json["_dlm_worker"] = worker_state
@@ -1401,7 +1391,7 @@ async def _dispatch_publication(
     status_json: dict,
     stats_json: dict | None,
     worker_state: dict,
-) -> bool | _PublicationSubmission:
+) -> bool | _JobSubmission:
     """Submit or poll a publication without blocking polling of other Rclone jobs."""
     receipt = worker_state.get("publication_receipt")
     if (
@@ -1409,9 +1399,7 @@ async def _dispatch_publication(
         or worker_state.get("publication_recovery_pending") is True
         or worker_state.get("publication_submission_pending") is True
     ):
-        await _finish_migration(
-            session, migration, rclone, status_json, stats_json, success=True
-        )
+        await _finish_migration(session, migration, rclone, status_json, stats_json, success=True)
         return True
 
     source_item = await _lock_source_item(session, migration)
@@ -1427,9 +1415,7 @@ async def _dispatch_publication(
             receipt, migration, source_item, destination_path, staging_path
         )
     ):
-        await _finish_migration(
-            session, migration, rclone, status_json, stats_json, success=True
-        )
+        await _finish_migration(session, migration, rclone, status_json, stats_json, success=True)
         return True
 
     publication_job_id = worker_state.get("publication_job_id")
@@ -1451,7 +1437,8 @@ async def _dispatch_publication(
             "publication_submission_pending": True,
         }
         migration.job_status = {**status_json, "_dlm_worker": worker_state}
-        return _PublicationSubmission(
+        return _JobSubmission(
+            kind="publication",
             execution_id=publication_execution_id,
             arguments=(
                 destination_config_row.config,
@@ -1468,9 +1455,7 @@ async def _dispatch_publication(
         or isinstance(publication_job_id, bool)
         or not isinstance(publication_execution_id, str)
     ):
-        await _finish_migration(
-            session, migration, rclone, status_json, stats_json, success=True
-        )
+        await _finish_migration(session, migration, rclone, status_json, stats_json, success=True)
         return True
     try:
         publication_status = await asyncio.to_thread(
@@ -1513,7 +1498,7 @@ async def _dispatch_active_job(
     rclone: Rclone,
     worker_id: str,
     migration_id: int,
-) -> bool | tuple[uuid.UUID, tuple[Any, ...]] | _PublicationSubmission:
+) -> bool | _JobSubmission:
     """Poll a claimed job, retry it when allowed, or persist its terminal state."""
     if migration.execution_id is None:
         await _finish_migration(
@@ -1570,11 +1555,7 @@ async def _dispatch_active_job(
                     "_dlm_worker": worker_state,
                 }
                 migration.job_status = status_json
-                await add_outbox_event(
-                    session=session,
-                    event_type="dlm.migration.update",
-                    payload=_migration_to_dict(migration),
-                )
+                await _emit_migration_update(session, migration)
                 return True
             logger.exception(
                 "Failed to poll Rclone job %s for migration %s",
@@ -1684,11 +1665,7 @@ async def _dispatch_migration(
                         "inspect its payload, and manually reconcile the migration."
                     ),
                 }
-                await add_outbox_event(
-                    session=session,
-                    event_type="dlm.migration.update",
-                    payload=_migration_to_dict(migration),
-                )
+                await _emit_migration_update(session, migration)
                 return True
 
             if migration.job_id is not None:
@@ -1703,20 +1680,8 @@ async def _dispatch_migration(
                     session, migration, rclone, worker_id
                 )
 
-    if isinstance(submission, _PublicationSubmission):
-        await _submit_claimed_publication(
-            session_factory,
-            migration_id,
-            rclone,
-            worker_id,
-            submission.execution_id,
-            submission.arguments,
-        )
-    elif submission is not None:
-        execution_id, copy_arguments = submission
-        await _submit_claimed_copy(
-            session_factory, migration_id, rclone, worker_id, execution_id, copy_arguments
-        )
+    if submission is not None:
+        await _submit_claimed_job(session_factory, migration_id, rclone, worker_id, submission)
     return True
 
 
@@ -1725,7 +1690,7 @@ async def _dispatch_queued_migration(  # pylint: disable=too-many-branches,too-m
     migration: Migration,
     rclone: Rclone,
     worker_id: str,
-) -> tuple[uuid.UUID, tuple[Any, ...]] | None:
+) -> _JobSubmission | None:
     """Prepare a staged copy and persist an uncertain submission claim."""
     source_item = None
     if migration.uid is not None:
@@ -1740,11 +1705,7 @@ async def _dispatch_queued_migration(  # pylint: disable=too-many-branches,too-m
                 "reconciliation_required": True,
                 "error": "Source data item is missing after staging was prepared",
             }
-            await add_outbox_event(
-                session=session,
-                event_type="dlm.migration.update",
-                payload=_migration_to_dict(migration),
-            )
+            await _emit_migration_update(session, migration)
             return None
         await _finish_migration(
             session,
@@ -1831,11 +1792,7 @@ async def _dispatch_queued_migration(  # pylint: disable=too-many-branches,too-m
                 "reconciliation_required": True,
                 "error": "Persisted staging path has no source snapshot",
             }
-            await add_outbox_event(
-                session=session,
-                event_type="dlm.migration.update",
-                payload=_migration_to_dict(migration),
-            )
+            await _emit_migration_update(session, migration)
             return None
         if not worker_state.get("snapshot_ready"):
             await _capture_source_snapshot(session, migration)
@@ -1903,37 +1860,42 @@ async def _dispatch_queued_migration(  # pylint: disable=too-many-branches,too-m
         ),
         "_dlm_worker": worker_state,
     }
-    return execution_id, (
-        source_config_data,
-        destination_config_data,
-        _rclone_backend(source_config_data),
-        source_item.uri or "",
-        source_storage_row.root_directory or "/",
-        _rclone_backend(destination_config_data),
-        stage_path,
-        destination_storage_row.root_directory or "/",
-        source_item.item_type,
-        str(execution_id),
+    return _JobSubmission(
+        "copy",
+        execution_id,
+        (
+            source_config_data,
+            destination_config_data,
+            _rclone_backend(source_config_data),
+            source_item.uri or "",
+            source_storage_row.root_directory or "/",
+            _rclone_backend(destination_config_data),
+            stage_path,
+            destination_storage_row.root_directory or "/",
+            source_item.item_type,
+            str(execution_id),
+        ),
     )
 
 
-async def _submit_claimed_copy(
+async def _submit_claimed_job(
     session_factory,
     migration_id: int,
     rclone: Rclone,
     worker_id: str,
-    execution_id: uuid.UUID,
-    copy_arguments: tuple[Any, ...],
+    submission: _JobSubmission,
 ) -> None:
-    """Submit only after the claim commits, then persist the resulting job ID."""
+    """Submit a committed copy or publication claim and persist its result."""
+    operation = "publication" if submission.kind == "publication" else "migration"
+    submitter = _publish_staged if submission.kind == "publication" else _execute_rclone_copy
     try:
         job_id, command = await asyncio.to_thread(
-            _execute_rclone_copy,
+            submitter,
             rclone,
-            *copy_arguments,
+            *submission.arguments,
         )
     except (RcloneException, OSError, RuntimeError, TypeError, ValueError) as exc:
-        logger.exception("Failed to submit migration %s to Rclone", migration_id)
+        logger.exception("Failed to submit %s %s to Rclone", operation, migration_id)
         job_id = None
         command = None
         submission_error = str(exc)
@@ -1942,85 +1904,48 @@ async def _submit_claimed_copy(
 
     async with session_factory() as session:
         async with session.begin():
-            migration = await session.scalar(
-                select(Migration)
-                .where(
-                    Migration.migration_id == migration_id,
-                    Migration.complete.is_(False),
-                    Migration.host_id == worker_id,
-                    Migration.execution_id == execution_id,
+            claim = select(Migration).where(
+                Migration.migration_id == migration_id,
+                Migration.complete.is_(False),
+                Migration.host_id == worker_id,
+            )
+            if submission.kind == "copy":
+                claim = claim.where(
+                    Migration.execution_id == submission.execution_id,
                     Migration.job_id.is_(None),
                 )
-                .with_for_update()
-            )
+            migration = await session.scalar(claim.with_for_update())
             if migration is None:
-                logger.error(
-                    "Submission claim for migration %s changed; reconcile it", migration_id
-                )
+                logger.error("%s claim for migration %s changed", operation, migration_id)
                 return
-            worker_state = (migration.job_status or {}).get("_dlm_worker", {})
-            if submission_error is not None:
-                migration.job_status = {
-                    "finished": False,
-                    "reconciliation_required": True,
-                    "error": f"Rclone submission outcome is uncertain: {submission_error}",
-                    "_dlm_worker": worker_state,
-                }
+            if submission.kind == "publication":
+                status = dict(migration.job_status or {})
+                worker_state = dict(status.get("_dlm_worker", {}))
+                if worker_state.get("publication_execution_id") != str(submission.execution_id):
+                    logger.error("Publication claim for migration %s changed", migration_id)
+                    return
+                worker_state.pop("publication_submission_pending", None)
+                if submission_error is not None:
+                    worker_state["publication_recovery_pending"] = True
+                    worker_state["publication_submission_error"] = submission_error
+                else:
+                    worker_state["publication_job_id"] = job_id
+                    worker_state["publication_command"] = command
+                status["_dlm_worker"] = worker_state
+                migration.job_status = status
             else:
-                migration.job_id = job_id
-                migration.command = command
-                migration.job_status = {"finished": False, "_dlm_worker": worker_state}
-
-
-async def _submit_claimed_publication(
-    session_factory,
-    migration_id: int,
-    rclone: Rclone,
-    worker_id: str,
-    execution_id: uuid.UUID,
-    publication_arguments: tuple[Any, ...],
-) -> None:
-    """Submit a committed publication claim, then persist its Rclone job ID."""
-    try:
-        job_id, command = await asyncio.to_thread(
-            _publish_staged, rclone, *publication_arguments
-        )
-    except (RcloneException, OSError, RuntimeError, TypeError, ValueError) as exc:
-        logger.exception("Failed to submit publication for migration %s", migration_id)
-        job_id = None
-        command = None
-        submission_error = str(exc)
-    else:
-        submission_error = None
-
-    async with session_factory() as session:
-        async with session.begin():
-            migration = await session.scalar(
-                select(Migration)
-                .where(
-                    Migration.migration_id == migration_id,
-                    Migration.complete.is_(False),
-                    Migration.host_id == worker_id,
-                )
-                .with_for_update()
-            )
-            if migration is None:
-                logger.error("Publication claim for migration %s changed", migration_id)
-                return
-            status = dict(migration.job_status or {})
-            worker_state = dict(status.get("_dlm_worker", {}))
-            if worker_state.get("publication_execution_id") != str(execution_id):
-                logger.error("Publication claim for migration %s changed", migration_id)
-                return
-            worker_state.pop("publication_submission_pending", None)
-            if submission_error is not None:
-                worker_state["publication_recovery_pending"] = True
-                worker_state["publication_submission_error"] = submission_error
-            else:
-                worker_state["publication_job_id"] = job_id
-                worker_state["publication_command"] = command
-            status["_dlm_worker"] = worker_state
-            migration.job_status = status
+                worker_state = (migration.job_status or {}).get("_dlm_worker", {})
+                if submission_error is not None:
+                    migration.job_status = {
+                        "finished": False,
+                        "reconciliation_required": True,
+                        "error": f"Rclone submission outcome is uncertain: {submission_error}",
+                        "_dlm_worker": worker_state,
+                    }
+                else:
+                    migration.job_id = job_id
+                    migration.command = command
+                    migration.job_status = {"finished": False, "_dlm_worker": worker_state}
 
 
 async def _run_worker_iteration(
