@@ -312,6 +312,22 @@ async def test_failed_migration_reservation_rolls_back_with_outbox(engine, monke
 
 @pytest.mark.integration_test
 @pytest.mark.asyncio
+async def test_worker_advisory_lease_tracks_postgres_owner_liveness(engine):
+    """PostgreSQL session locks distinguish active worker owners from removed ones."""
+    worker_id = f"lease-test-{uuid.uuid4()}"
+    lease = await rclone_worker._WorkerLease.acquire(engine, worker_id)
+    try:
+        assert await lease.owner_is_live(worker_id)
+        with pytest.raises(RuntimeError, match="already active"):
+            await rclone_worker._WorkerLease.acquire(engine, worker_id)
+    finally:
+        await lease.close()
+
+    assert not await lease.owner_is_live(worker_id)
+
+
+@pytest.mark.integration_test
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["tree", "outbox", "replacement"])
 async def test_local_publication_recovers_after_database_rollback(
     engine, tmp_path, monkeypatch, failure
@@ -326,8 +342,10 @@ async def test_local_publication_recovers_after_database_rollback(
     )
     execution_id = uuid.uuid4()
     migration_id = None
-    stage = tmp_path / "stage"
+    staging_uri = rclone_worker._migration_stage_path("/destination", destination_uid)
+    stage = tmp_path / staging_uri.lstrip("/")
     final = tmp_path / "destination"
+    stage.parent.mkdir(parents=True, exist_ok=True)
     stage.write_bytes(b"publication-recovery")
     config = {
         "name": f"recovery-{destination_id}",
@@ -335,7 +353,12 @@ async def test_local_publication_recovers_after_database_rollback(
         "root_path": str(tmp_path),
         "parameters": {},
     }
-    worker_state = {"staging_path": "/stage", "publication_pending": True, "snapshot_ready": True}
+    worker_state = {
+        "staging_path": staging_uri,
+        "publication_pending": True,
+        "snapshot_ready": True,
+        "item_type": "file",
+    }
     status = {"finished": True, "success": True, "_dlm_worker": worker_state}
     rclone = embedded_rclone.Rclone(library)
     original_config_path = rclone.rpc("config/paths")["config"]
@@ -407,12 +430,53 @@ async def test_local_publication_recovers_after_database_rollback(
                 await rclone_worker._finish_migration(
                     db_session, migration, rclone, migration.job_status, None, success=True
                 )
+        assert stage.exists()
+        assert not final.exists()
+        async with factory() as db_session:
+            migration = await db_session.get(Migration, migration_id)
+            receipt = migration.job_status["_dlm_worker"]["publication_receipt"]
+            assert receipt["stage_identity"]["inode"]
+
+        publication_execution_id = str(uuid.uuid4())
+        publication_job_id, _ = rclone_worker._publish_staged(
+            rclone,
+            config,
+            "/",
+            "/destination",
+            staging_uri,
+            "file",
+            publication_execution_id,
+        )
+        deadline = asyncio.get_running_loop().time() + 30
+        while True:
+            publication_status, _ = rclone_worker._poll_rclone_job(
+                rclone, publication_job_id, publication_execution_id
+            )
+            if publication_status["finished"]:
+                assert publication_status["success"] is True
+                break
+            if asyncio.get_running_loop().time() >= deadline:
+                pytest.fail("Rclone publication did not finish")
+            await asyncio.sleep(0.05)
+
+        async with factory() as db_session:
+            async with db_session.begin():
+                migration = await db_session.get(Migration, migration_id)
+                state = dict(migration.job_status["_dlm_worker"])
+                state["publication_job_id"] = publication_job_id
+                state["publication_execution_id"] = publication_execution_id
+                state["publication_status"] = publication_status
+                migration.job_status = {**migration.job_status, "_dlm_worker": state}
         assert not stage.exists()
         assert final.read_bytes() == b"publication-recovery"
         async with factory() as db_session:
             migration = await db_session.get(Migration, migration_id)
             assert migration.complete is False
-            assert migration.job_status["_dlm_worker"]["publication_receipt"]["identity"]["inode"]
+            assert (
+                migration.job_status["_dlm_worker"]["publication_receipt"]["stage_identity"][
+                "inode"
+                ]
+            )
 
         if failure == "replacement":
             other = tmp_path / "unrelated"

@@ -147,7 +147,9 @@ def test_staging_tree_matches_snapshot(case):
         "unsafe": [{"Name": "../other", "IsDir": False}],
     }
     rclone = mock.Mock()
-    rclone.rpc.return_value = {"list": entries[case]}
+    rclone.rpc.side_effect = lambda method, **_kwargs: (
+        {"item": {"IsDir": True}} if method == "operations/stat" else {"list": entries[case]}
+    )
     if case == "valid":
         rclone_worker._verify_staging_tree(
             rclone, {"name": "destination"}, "/", "/stage", items, root_uid
@@ -221,25 +223,41 @@ def test_remote_retry_supports_s3_and_sftp(source, destination, expected):
     assert _remote_retry_enabled(source, destination) is expected
 
 
+def test_s3_container_copy_config_enables_directory_markers():
+    """Container copies preserve empty directories without mutating stored config."""
+    config = {"name": "destination", "type": "s3", "parameters": {"provider": "Other"}}
+
+    copy_config = rclone_worker._copy_backend_config(config, preserve_empty_dirs=True)
+
+    assert copy_config["parameters"] == {
+        "provider": "Other",
+        "no_check_bucket": True,
+        "directory_markers": True,
+    }
+    assert config["parameters"] == {"provider": "Other"}
+
+
 @pytest.mark.parametrize("backend", ["s3", "sftp", "alias"])
 @pytest.mark.parametrize("item_type", ["file", "container"])
 def test_publication_moves_staged_data_when_destination_absent(backend, item_type):
-    """Best-effort publication uses the appropriate move for files and containers."""
+    """Publication submits the appropriate asynchronous move for files and containers."""
     destination_config = {"name": "destination", "type": backend, "parameters": {}}
     rclone = mock.Mock()
     rclone.rpc.side_effect = lambda method, **kwargs: (
         {"item": {"Name": "stage"} if kwargs["remote"].endswith("staging") else None}
         if method == "operations/stat"
-        else {}
+        else {"jobid": 42}
     )
-    _publish_staged(
+    job_id, _ = _publish_staged(
         rclone,
         destination_config,
         "/",
         "/destination/file",
         "/destination/file.staging",
         item_type,
+        "publication-execution",
     )
+    assert job_id == 42
     methods = [call.args[0] for call in rclone.rpc.call_args_list]
     assert methods.count("sync/move" if item_type == "container" else "operations/movefile") == 1
     stat_remotes = [
@@ -255,7 +273,12 @@ def test_publication_moves_staged_data_when_destination_absent(backend, item_typ
         if call.args[0] == ("sync/move" if item_type == "container" else "operations/movefile")
     )
     if item_type == "container":
-        assert move_call.kwargs["_config"] == {"CreateEmptySrcDirs": True}
+        assert move_call.kwargs["_config"] == {
+            "CreateEmptySrcDirs": True,
+            "NoCheckDest": True,
+        }
+    assert move_call.kwargs["_async"] is True
+    assert move_call.kwargs["_group"] == "publication-execution"
 
 
 @pytest.mark.parametrize(
@@ -290,6 +313,7 @@ def test_publication_refuses_unsafe_preconditions(case):
             "/destination/file",
             "/destination/file.staging",
             "file",
+            "publication-execution",
         )
     assert not any(call.args[0] == "operations/movefile" for call in rclone.rpc.call_args_list)
 
@@ -346,14 +370,27 @@ def test_real_rclone_stages_and_publishes_file(tmp_path):
                 pytest.fail("Rclone staging copy did not finish")
             time.sleep(0.05)
 
-        _publish_staged(
+        publication_execution_id = str(uuid.uuid4())
+        publication_job_id, _ = _publish_staged(
             rclone,
             destination_config,
             "/",
             "/data.bin",
             "/.data.bin.staging",
             "file",
+            publication_execution_id,
         )
+        deadline = time.monotonic() + 30
+        while True:
+            status, _ = _poll_rclone_job(
+                rclone, publication_job_id, publication_execution_id
+            )
+            if status["finished"]:
+                assert status["success"] is True
+                break
+            if time.monotonic() >= deadline:
+                pytest.fail("Rclone publication did not finish")
+            time.sleep(0.05)
         assert (destination_root / "data.bin").read_bytes() == source_file.read_bytes()
         assert not (destination_root / ".data.bin.staging").exists()
     finally:
@@ -625,7 +662,10 @@ def test_execute_copy_configures_s3_on_both_endpoints_without_mutating_config(it
 
     calls = rclone.rpc.call_args_list
     assert calls[0].kwargs["parameters"] == {"no_check_bucket": True}
-    assert calls[1].kwargs["parameters"] == {"provider": "Other", "no_check_bucket": True}
+    expected_destination_parameters = {"provider": "Other", "no_check_bucket": True}
+    if item_type == "container":
+        expected_destination_parameters["directory_markers"] = True
+    assert calls[1].kwargs["parameters"] == expected_destination_parameters
     assert source["parameters"] == {"no_check_bucket": False}
     assert destination["parameters"] == {"provider": "Other"}
     assert "s3-no-check-bucket" not in calls[2].kwargs
@@ -1123,11 +1163,65 @@ async def test_recovery_preserves_execution_id_for_committed_publication_receipt
 
     assert await _recover_owned_migrations(Session, object(), "worker-1") == 1
     assert migration.execution_id == execution_id
-    assert migration.job_status == {
-        "finished": True,
-        "success": True,
-        "_dlm_worker": worker_state,
+    assert migration.job_status["_dlm_worker"]["publication_recovery_pending"] is True
+    assert migration.job_status["_dlm_worker"]["publication_receipt"] == worker_state[
+        "publication_receipt"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_recovery_verifies_started_publication_without_rotating_execution_id():
+    """A started publication is verified after restart without polling its old job ID."""
+    execution_id = uuid.uuid4()
+    destination_uid = uuid.uuid4()
+    source_uid = uuid.uuid4()
+    staging_path = _migration_stage_path("/destination", destination_uid)
+    worker_state = {
+        "publication_pending": True,
+        "staging_path": staging_path,
+        "publication_job_id": 42,
+        "publication_execution_id": str(uuid.uuid4()),
+        "publication_receipt": {
+            "version": 1,
+            "execution_id": str(execution_id),
+            "destination_uid": str(destination_uid),
+            "source_uid": str(source_uid),
+            "item_type": "container",
+            "destination_path": "/destination",
+            "staging_path": staging_path,
+            "stage_identity": None,
+        },
     }
+    migration = SimpleNamespace(
+        migration_id=1,
+        complete=False,
+        host_id="worker-1",
+        job_id=27,
+        execution_id=execution_id,
+        uid=source_uid,
+        destination_uid=destination_uid,
+        destination_path="/destination",
+        job_status={"finished": True, "success": True, "_dlm_worker": worker_state},
+    )
+
+    class Session:
+        """Return the committed migration for startup recovery."""
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        def begin(self):
+            return _Transaction()
+
+        async def scalars(self, _statement):
+            return SimpleNamespace(all=lambda: [migration])
+
+    assert await _recover_owned_migrations(Session, object(), "worker-1") == 1
+    assert migration.execution_id == execution_id
+    assert migration.job_status["_dlm_worker"]["publication_recovery_pending"] is True
 
 
 @pytest.mark.asyncio
@@ -1182,17 +1276,83 @@ async def test_recovery_quarantines_receipt_for_a_different_execution():
 @pytest.mark.asyncio
 async def test_cleanup_keeps_unowned_destination_and_reserved_row():
     """A failure cannot delete pre-existing destination data or the reserved UID."""
+    destination_uid = uuid.uuid4()
     migration = SimpleNamespace(
         migration_id=1,
-        destination_uid=uuid.uuid4(),
+        destination_uid=destination_uid,
         destination_path="/destination/file",
+        job_status={
+            "_dlm_worker": {
+                "staging_path": "/unowned-stage",
+                "item_type": "file",
+            }
+        },
     )
-    session = SimpleNamespace()
-    rclone = SimpleNamespace()
+    rclone = mock.Mock()
 
-    await rclone_worker._cleanup_partial_destination(session, migration, rclone)
+    await rclone_worker._cleanup_partial_destination(None, migration, rclone)
 
     assert migration.destination_uid is not None
+    assert migration.job_status["staging_cleanup_required"] is True
+    assert migration.job_status["staging_cleanup_path"] == "/unowned-stage"
+    rclone.rpc.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_removes_owned_staging_container_only(monkeypatch):
+    """Terminal failures purge the proven staging path, never the final destination."""
+    destination_uid = uuid.uuid4()
+    destination_path = "/destination/container"
+    staging_path = rclone_worker._migration_stage_path(destination_path, destination_uid)
+    storage = SimpleNamespace(root_directory="/archive")
+    config = SimpleNamespace(config={"name": "destination", "type": "s3", "parameters": {}})
+    migration = SimpleNamespace(
+        migration_id=9,
+        destination_uid=destination_uid,
+        destination_path=destination_path,
+        destination_storage_id=uuid.uuid4(),
+        job_status={
+            "_dlm_worker": {
+                "staging_path": staging_path,
+                "item_type": "container",
+            }
+        },
+    )
+    calls = []
+
+    class Session:
+        """Return the destination storage row."""
+
+        async def scalar(self, _statement):
+            return storage
+
+    class Rclone:
+        """Record backend operations and report an existing staged tree."""
+
+        def rpc(self, method, **parameters):
+            calls.append((method, parameters))
+            if method == "operations/stat":
+                return {"item": {"IsDir": True}}
+            return {}
+
+    async def load_destination_config(*_args):
+        return config
+
+    monkeypatch.setattr(rclone_worker, "_load_destination_config", load_destination_config)
+    await rclone_worker._cleanup_partial_destination(Session(), migration, Rclone())
+
+    assert [method for method, _ in calls] == [
+        "config/create",
+        "operations/stat",
+        "operations/purge",
+    ]
+    assert calls[1][1]["remote"] == f"archive{staging_path}"
+    assert calls[2][1]["remote"] == f"archive{staging_path}"
+    assert all(
+        parameters.get("remote") != f"archive{destination_path}"
+        for _, parameters in calls
+    )
+    assert "staging_cleanup_required" not in migration.job_status
 
 
 @pytest.mark.asyncio
@@ -1281,6 +1441,101 @@ async def test_poll_error_leaves_job_in_progress(monkeypatch):
     assert not await _dispatch_migration(Session, 1, object(), "worker-1")
     assert migration.complete is False
     assert migration.job_status == {"finished": False}
+
+
+@pytest.mark.asyncio
+async def test_expired_rclone_job_is_reconciled_and_emits_outbox_event(monkeypatch):
+    """An unknown job ID does not remain in an endless polling loop."""
+    migration = SimpleNamespace(
+        migration_id=1,
+        job_id=27,
+        host_id="worker-1",
+        execution_id=uuid.uuid4(),
+        job_status={"finished": False},
+        complete=False,
+    )
+    events = []
+
+    class Session:
+        """Provide the transaction and migration lookup used by dispatch."""
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        def begin(self):
+            return _Transaction()
+
+        async def scalar(self, _statement):
+            return migration
+
+    async def record_event(**kwargs):
+        events.append(kwargs)
+
+    def unknown_job(*_args):
+        raise embedded_rclone.RcloneException({"error": "job not found"}, 404)
+
+    monkeypatch.setattr(rclone_worker, "_poll_rclone_job", unknown_job)
+    monkeypatch.setattr(rclone_worker, "add_outbox_event", record_event)
+    monkeypatch.setattr(rclone_worker, "_migration_to_dict", lambda item: dict(item.job_status))
+
+    assert await _dispatch_migration(Session, 1, object(), "worker-1")
+    assert migration.complete is False
+    assert migration.job_status["reconciliation_required"] is True
+    assert "no longer knows job 27" in migration.job_status["error"]
+    assert len(events) == 1
+    assert events[0]["event_type"] == "dlm.migration.update"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_live", [True, False])
+async def test_removed_worker_jobs_are_quarantined_without_polling(owner_live, monkeypatch):
+    """A replacement worker reconciles only after the owner's advisory lease is gone."""
+    migration = SimpleNamespace(
+        migration_id=1,
+        complete=False,
+        host_id="worker-removed",
+        job_id=27,
+        execution_id=uuid.uuid4(),
+        job_status={"finished": False},
+    )
+    events = []
+
+    class Session:
+        """Return the migration selected for owner-liveness checks."""
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        def begin(self):
+            return _Transaction()
+
+        async def scalars(self, _statement):
+            return SimpleNamespace(all=lambda: [migration])
+
+    class Lease:
+        async def owner_is_live(self, _worker_id):
+            return owner_live
+
+    async def record_event(**kwargs):
+        events.append(kwargs)
+
+    monkeypatch.setattr(rclone_worker, "add_outbox_event", record_event)
+    monkeypatch.setattr(rclone_worker, "_migration_to_dict", lambda item: dict(item.job_status))
+
+    count = await rclone_worker._reconcile_orphaned_migrations(
+        Session, Lease(), "worker-2"
+    )
+
+    assert count == (0 if owner_live else 1)
+    assert bool(migration.job_status.get("reconciliation_required")) is (not owner_live)
+    assert len(events) == (0 if owner_live else 1)
+    assert migration.complete is False
 
 
 @pytest.mark.asyncio

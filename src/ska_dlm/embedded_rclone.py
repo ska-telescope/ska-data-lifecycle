@@ -3,6 +3,7 @@
 import json
 import os
 from ctypes import CDLL, Structure, c_char_p, c_int
+from threading import RLock
 from typing import Any
 
 
@@ -57,20 +58,22 @@ class Rclone:
         self._library.RcloneInitialize.argtypes = ()
         self._library.RcloneFinalize.restype = None
         self._library.RcloneFinalize.argtypes = ()
+        self._rpc_lock = RLock()
         self._library.RcloneInitialize()
 
     def rpc(self, method: str, **parameters: Any) -> dict[str, Any]:
         """Call an Rclone RC method and return its JSON object response."""
-        library = self._library
-        if library is None:
-            raise RuntimeError("librclone has already been finalized")
-        response = library.RcloneRPC(
-            method.encode("utf-8"), json.dumps(parameters).encode("utf-8")
-        )
-        try:
-            output = json.loads(response.Output.value.decode("utf-8"))
-        finally:
-            library.RcloneFreeString(response.Output)
+        with self._rpc_lock:
+            library = self._library
+            if library is None:
+                raise RuntimeError("librclone has already been finalized")
+            response = library.RcloneRPC(
+                method.encode("utf-8"), json.dumps(parameters).encode("utf-8")
+            )
+            try:
+                output = json.loads(response.Output.value.decode("utf-8"))
+            finally:
+                library.RcloneFreeString(response.Output)
         if not isinstance(output, dict):
             raise TypeError(f"Rclone RPC {method!r} returned a non-object response")
         if response.Status != 200:
@@ -79,6 +82,7 @@ class Rclone:
 
     def close(self) -> None:
         """Finalize librclone once."""
-        if self._library is not None:
-            self._library.RcloneFinalize()
-            self._library = None
+        with self._rpc_lock:
+            if self._library is not None:
+                self._library.RcloneFinalize()
+                self._library = None

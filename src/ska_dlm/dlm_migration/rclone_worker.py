@@ -3,6 +3,7 @@
 # pylint: disable=too-many-lines
 
 import asyncio
+import hashlib
 import logging
 import os
 import posixpath
@@ -10,10 +11,11 @@ import random
 import socket
 import stat
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
 
-from sqlalchemy import and_, delete, literal, or_, select
+from sqlalchemy import and_, delete, literal, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.exc import SQLAlchemyError
@@ -42,6 +44,72 @@ _EDGE_INSERT_BATCH_SIZE = 10_000
 _MAX_COPY_ATTEMPTS = 5
 _RETRY_BASE_SECONDS = 10
 _RETRY_MAX_SECONDS = 300
+
+
+@dataclass(frozen=True)
+class _PublicationSubmission:
+    """A committed claim for an asynchronous staged-payload publication."""
+
+    execution_id: uuid.UUID
+    arguments: tuple[Any, ...]
+
+
+class _WorkerLease:
+    """Hold a PostgreSQL advisory lock for one worker process."""
+
+    def __init__(self, engine, connection, lock_id: int):
+        self._engine = engine
+        self._connection = connection
+        self._lock_id = lock_id
+
+    @staticmethod
+    def _key_for_worker(worker_id: str) -> int:
+        key = f"ska-dlm-rclone-worker:{worker_id}".encode()
+        return int.from_bytes(hashlib.sha256(key).digest()[:8], "big", signed=True)
+
+    @classmethod
+    async def acquire(cls, engine, worker_id: str) -> "_WorkerLease":
+        lock_id = cls._key_for_worker(worker_id)
+        connection = await engine.connect()
+        try:
+            acquired = await connection.scalar(
+                text("SELECT pg_try_advisory_lock(:lock_id)"), {"lock_id": lock_id}
+            )
+            await connection.commit()
+            if not acquired:
+                raise RuntimeError(f"Rclone worker ID {worker_id!r} is already active")
+            return cls(engine, connection, lock_id)
+        except (SQLAlchemyError, RuntimeError):
+            await connection.close()
+            raise
+
+    async def owner_is_live(self, worker_id: str) -> bool:
+        """Check liveness without polling a job owned by another Rclone process."""
+        async with self._engine.connect() as connection:
+            lock_id = self._key_for_worker(worker_id)
+            acquired = await connection.scalar(
+                text("SELECT pg_try_advisory_lock(:lock_id)"), {"lock_id": lock_id}
+            )
+            if acquired:
+                try:
+                    await connection.scalar(
+                        text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": lock_id}
+                    )
+                finally:
+                    await connection.commit()
+                return False
+            await connection.commit()
+            return True
+
+    async def close(self) -> None:
+        """Release the worker lease before closing its database connection."""
+        try:
+            await self._connection.scalar(
+                text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": self._lock_id}
+            )
+            await self._connection.commit()
+        finally:
+            await self._connection.close()
 
 
 class RcloneRPCClient(Protocol):  # pylint: disable=too-few-public-methods
@@ -100,14 +168,18 @@ def _publish_staged(
     destination_uri: str,
     staging_uri: str,
     item_type: str,
-) -> None:
-    """Publish staged data using Rclone's best-effort move."""
+    execution_id: str,
+) -> tuple[int, str]:
+    """Submit an asynchronous move for staged data."""
     destination_fs = _rclone_backend(destination_config)
     destination_path = _storage_remote_path(destination_storage_root, destination_uri)
     staging_path = _storage_remote_path(destination_storage_root, staging_uri)
     is_container = item_type == "container"
 
-    rclone.rpc("config/create", **_copy_backend_config(destination_config))
+    rclone.rpc(
+        "config/create",
+        **_copy_backend_config(destination_config, preserve_empty_dirs=is_container),
+    )
     stage_info = rclone.rpc("operations/stat", fs=destination_fs, remote=staging_path.lstrip("/"))
     if "item" not in stage_info:
         raise ValueError("Rclone returned an invalid staging stat response")
@@ -121,21 +193,29 @@ def _publish_staged(
     if destination_info["item"] is not None:
         raise ValueError("Destination already exists; refusing to overwrite it")
 
+    parameters: dict[str, Any]
     if is_container:
-        rclone.rpc(
-            "sync/move",
-            srcFs=f"{destination_fs}{staging_path}",
-            dstFs=f"{destination_fs}{destination_path}",
-            _config={"CreateEmptySrcDirs": True},
-        )
+        method = "sync/move"
+        parameters = {
+            "srcFs": f"{destination_fs}{staging_path}",
+            "dstFs": f"{destination_fs}{destination_path}",
+            "_config": {"CreateEmptySrcDirs": True, "NoCheckDest": True},
+        }
     else:
-        rclone.rpc(
-            "operations/movefile",
-            srcFs=destination_fs,
-            srcRemote=staging_path,
-            dstFs=destination_fs,
-            dstRemote=destination_path,
-        )
+        method = "operations/movefile"
+        parameters = {
+            "srcFs": destination_fs,
+            "srcRemote": staging_path,
+            "dstFs": destination_fs,
+            "dstRemote": destination_path,
+        }
+    parameters["_async"] = True
+    parameters["_group"] = execution_id
+    response = rclone.rpc(method, **parameters)
+    job_id = response.get("jobid")
+    if not isinstance(job_id, int) or isinstance(job_id, bool):
+        raise ValueError(f"Rclone {method} did not return a valid job ID")
+    return job_id, f"{method} {parameters}"
 
 
 # pylint: disable=too-many-locals
@@ -248,11 +328,14 @@ def _copy_request(
     }
 
 
-def _copy_backend_config(config: dict) -> dict:
+def _copy_backend_config(config: dict, *, preserve_empty_dirs: bool = False) -> dict:
     """Apply copy-specific backend options without modifying the database config."""
     config = rclone_config_for_process(config)
     if config.get("type") == "s3":
-        return {**config, "parameters": {**config.get("parameters", {}), "no_check_bucket": True}}
+        parameters = {**config.get("parameters", {}), "no_check_bucket": True}
+        if preserve_empty_dirs:
+            parameters["directory_markers"] = True
+        return {**config, "parameters": parameters}
     return config
 
 
@@ -272,7 +355,10 @@ def _execute_rclone_copy(
 ) -> tuple[int, str]:
     """Create the required remotes and submit one asynchronous Rclone copy."""
     rclone.rpc("config/create", **_copy_backend_config(source_config))
-    rclone.rpc("config/create", **_copy_backend_config(destination_config))
+    rclone.rpc(
+        "config/create",
+        **_copy_backend_config(destination_config, preserve_empty_dirs=item_type == "container"),
+    )
     method, parameters = _copy_request(
         src_fs,
         src_remote,
@@ -455,15 +541,34 @@ def _verify_staging_tree(  # pylint: disable=too-many-branches
     root_uid: uuid.UUID,
 ) -> None:
     """Check staged paths and types against the copied snapshot without reading payloads."""
+    _verify_remote_tree(rclone, destination_config, storage_root, staging_uri, source_items, root_uid)
+
+
+def _verify_remote_tree(  # pylint: disable=too-many-branches
+    rclone: RcloneRPCClient,
+    destination_config: dict,
+    storage_root: str,
+    remote_uri: str,
+    source_items: dict[uuid.UUID, DataItem],
+    root_uid: uuid.UUID,
+) -> None:
+    """Check remote paths and types against the copied snapshot without reading payloads."""
     root = source_items[root_uid]
     fs = _rclone_backend(destination_config)
-    stage = _storage_remote_path(storage_root, staging_uri).lstrip("/")
-    rclone.rpc("config/create", **_copy_backend_config(destination_config))
+    remote_path = _storage_remote_path(storage_root, remote_uri).lstrip("/")
+    rclone.rpc(
+        "config/create",
+        **_copy_backend_config(
+            destination_config, preserve_empty_dirs=root.item_type == "container"
+        ),
+    )
+    root_info = rclone.rpc("operations/stat", fs=fs, remote=remote_path)
+    root_item = root_info.get("item")
+    if not isinstance(root_item, dict) or root_item.get("IsDir") is not (
+        root.item_type == "container"
+    ):
+        raise ValueError("Remote tree root is missing or has the wrong type")
     if root.item_type == "file":
-        info = rclone.rpc("operations/stat", fs=fs, remote=stage)
-        item = info.get("item")
-        if not isinstance(item, dict) or item.get("IsDir") is not False:
-            raise ValueError("Staged file is missing or is not a file")
         return
     expected_files = set()
     expected_dirs = {""}
@@ -481,7 +586,7 @@ def _verify_staging_tree(  # pylint: disable=too-many-branches
     found_files = set()
     found_dirs = {""}
     pending = [""]
-    stage_fs = f"{fs}{_storage_remote_path(storage_root, staging_uri)}"
+    stage_fs = f"{fs}{_storage_remote_path(storage_root, remote_uri)}"
     while pending:
         directory = pending.pop()
         result = rclone.rpc(
@@ -676,13 +781,88 @@ async def _load_destination_config(session: AsyncSession, migration: Migration) 
 async def _cleanup_partial_destination(
     session: AsyncSession, migration: Migration, rclone: Rclone
 ) -> None:
-    """Preserve destinations whose ownership cannot be established."""
-    del session, rclone
-    logger.warning(
-        "Migration %s may have left partial data at %s; manual inspection is required",
-        migration.migration_id,
-        migration.destination_path,
+    """Delete only the deterministic staging path owned by this reservation."""
+    status = dict(migration.job_status or {})
+    worker_state = status.get("_dlm_worker", {})
+    staging_path = worker_state.get("staging_path") if isinstance(worker_state, dict) else None
+    expected_path = (
+        _migration_stage_path(migration.destination_path, migration.destination_uid)
+        if migration.destination_uid is not None and migration.destination_path
+        else None
     )
+    if not isinstance(staging_path, str) or not staging_path:
+        return
+    if (
+        staging_path != expected_path
+        or status.get("reconciliation_required") is True
+        or worker_state.get("publication_receipt") is not None
+    ):
+        error = (
+            "Staging data was retained because ownership or publication state is uncertain."
+        )
+        status.update(
+            staging_cleanup_required=True,
+            staging_cleanup_path=staging_path,
+            staging_cleanup_error=error,
+        )
+        migration.job_status = status
+        logger.warning(
+            "Staging data for migration %s requires manual inspection at %s",
+            migration.migration_id,
+            staging_path,
+        )
+        return
+
+    try:
+        destination_storage = await session.scalar(
+            select(Storage).where(Storage.storage_id == migration.destination_storage_id)
+        )
+        if destination_storage is None:
+            raise ValueError("Destination storage no longer exists")
+        destination_config_row = await _load_destination_config(session, migration)
+        storage_root = destination_storage.root_directory or "/"
+        remote_path = _storage_remote_path(storage_root, staging_path).lstrip("/")
+        config = destination_config_row.config
+        await asyncio.to_thread(
+            rclone.rpc,
+            "config/create",
+            **_copy_backend_config(
+                config, preserve_empty_dirs=worker_state.get("item_type") == "container"
+            ),
+        )
+        stage_info = await asyncio.to_thread(
+            rclone.rpc, "operations/stat", fs=_rclone_backend(config), remote=remote_path
+        )
+        if "item" not in stage_info:
+            raise ValueError("Rclone returned an invalid staging stat response")
+        if stage_info["item"] is None:
+            return
+        method = (
+            "operations/purge"
+            if worker_state.get("item_type") == "container"
+            else "operations/deletefile"
+        )
+        await asyncio.to_thread(
+            rclone.rpc, method, fs=_rclone_backend(config), remote=remote_path
+        )
+        logger.info(
+            "Removed migration-owned staging data for migration %s at %s",
+            migration.migration_id,
+            staging_path,
+        )
+    except (SQLAlchemyError, OSError, RcloneException, RuntimeError, TypeError, ValueError) as exc:
+        status.update(
+            staging_cleanup_required=True,
+            staging_cleanup_path=staging_path,
+            staging_cleanup_error=str(exc),
+        )
+        migration.job_status = status
+        logger.warning(
+            "Could not remove migration-owned staging data for migration %s at %s: %s",
+            migration.migration_id,
+            staging_path,
+            exc,
+        )
 
 
 async def _resolve_failed_reservation(session: AsyncSession, migration: Migration) -> None:
@@ -704,6 +884,99 @@ async def _resolve_failed_reservation(session: AsyncSession, migration: Migratio
     destination.UID_deletion = datetime.now()
 
 
+async def _prepare_publication_receipt(
+    migration: Migration,
+    rclone: Rclone,
+    status_json: dict,
+    source_item: DataItem,
+    source_items: dict[uuid.UUID, DataItem],
+    destination_storage: Storage,
+    destination_config_row: StorageConfig,
+    worker_state: dict,
+) -> None:
+    """Validate staged data and commit durable ownership evidence before moving it."""
+    if migration.execution_id is None or migration.destination_uid is None:
+        raise ValueError("Migration publication has no execution or destination UID")
+    destination_path = migration.destination_path or source_item.uri or ""
+    staging_path = worker_state.get("staging_path")
+    if not isinstance(staging_path, str) or not staging_path:
+        raise ValueError("Migration staging path is missing")
+    if staging_path != _migration_stage_path(destination_path, migration.destination_uid):
+        raise ValueError("Migration staging path is not owned by its destination reservation")
+    storage_root = destination_storage.root_directory or "/"
+    _storage_remote_path(storage_root, destination_path)
+    _storage_remote_path(storage_root, staging_path)
+    config = destination_config_row.config
+    await asyncio.to_thread(
+        _verify_staging_tree,
+        rclone,
+        config,
+        storage_root,
+        staging_path,
+        source_items,
+        source_item.UID,
+    )
+    destination_fs = _rclone_backend(config)
+    destination_remote = _storage_remote_path(storage_root, destination_path).lstrip("/")
+    await asyncio.to_thread(
+        rclone.rpc,
+        "config/create",
+        **_copy_backend_config(config, preserve_empty_dirs=source_item.item_type == "container"),
+    )
+    destination_info = await asyncio.to_thread(
+        rclone.rpc, "operations/stat", fs=destination_fs, remote=destination_remote
+    )
+    if "item" not in destination_info:
+        raise ValueError("Rclone returned an invalid destination stat response")
+    if destination_info["item"] is not None:
+        raise ValueError("Destination already exists; refusing to overwrite it")
+    stage_identity = None
+    if source_item.item_type == "file":
+        stage_identity = await asyncio.to_thread(
+            _local_file_identity, config, storage_root, staging_path
+        )
+    receipt = {
+        "version": 1,
+        "execution_id": str(migration.execution_id),
+        "destination_uid": str(migration.destination_uid),
+        "source_uid": str(source_item.UID),
+        "item_type": source_item.item_type,
+        "destination_path": destination_path,
+        "staging_path": staging_path,
+        "stage_identity": stage_identity,
+    }
+    worker_state = {
+        **worker_state,
+        "item_type": source_item.item_type,
+        "publication_receipt": receipt,
+    }
+    migration.job_status = {**status_json, "_dlm_worker": worker_state}
+    migration.complete = False
+    migration.completion_date = None
+
+
+def _validate_publication_receipt(
+    receipt: dict, migration: Migration, source_item: DataItem, destination_path: str, stage: str
+) -> bool:
+    """Confirm persisted publication evidence belongs to this migration."""
+    if migration.execution_id is None:
+        return False
+    if receipt.get("execution_id") != str(migration.execution_id):
+        return False
+    if receipt.get("destination_path") != destination_path or receipt.get("staging_path") != stage:
+        return False
+    if "version" not in receipt:
+        return source_item.item_type == "file" and isinstance(receipt.get("identity"), dict)
+    return (
+        receipt.get("version") == 1
+        and migration.destination_uid is not None
+        and stage == _migration_stage_path(destination_path, migration.destination_uid)
+        and receipt.get("destination_uid") == str(migration.destination_uid)
+        and receipt.get("source_uid") == str(source_item.UID)
+        and receipt.get("item_type") == source_item.item_type
+    )
+
+
 async def _finish_migration(  # pylint: disable=too-many-branches,too-many-statements
     session: AsyncSession,
     migration: Migration,
@@ -716,8 +989,8 @@ async def _finish_migration(  # pylint: disable=too-many-branches,too-many-state
     """Persist terminal job status and its transactional data-item changes."""
     migration.job_status = status_json
     migration.job_stats = stats_json
-    migration.complete = True
-    migration.completion_date = datetime.now()
+    migration.complete = not success and status_json.get("reconciliation_required") is not True
+    migration.completion_date = datetime.now() if migration.complete else None
     source_item = await _lock_source_item(session, migration)
     if success and source_item is None:
         status_json = dict(status_json)
@@ -730,16 +1003,20 @@ async def _finish_migration(  # pylint: disable=too-many-branches,too-many-state
         migration.complete = False
         migration.completion_date = None
         success = False
+        await _cleanup_partial_destination(session, migration, rclone)
     if success and source_item is not None:
-        destination_storage = await session.scalar(
-            select(Storage).where(Storage.storage_id == migration.destination_storage_id)
-        )
-        if destination_storage is None:
-            raise ValueError(
-                f"Destination storage {migration.destination_storage_id} no longer exists"
-            )
+        destination_storage = None
         worker_state = status_json.get("_dlm_worker", {})
+        source_items: dict[uuid.UUID, DataItem] = {}
+        source_edges: list[tuple[uuid.UUID, uuid.UUID]] = []
         try:
+            destination_storage = await session.scalar(
+                select(Storage).where(Storage.storage_id == migration.destination_storage_id)
+            )
+            if destination_storage is None:
+                raise ValueError(
+                    f"Destination storage {migration.destination_storage_id} no longer exists"
+                )
             if not isinstance(worker_state, dict):
                 raise ValueError("Migration worker state is invalid")
             destination_config_row = await _load_destination_config(session, migration)
@@ -752,15 +1029,44 @@ async def _finish_migration(  # pylint: disable=too-many-branches,too-many-state
             _storage_remote_path(storage_root, destination_path)
             _storage_remote_path(storage_root, staging_path)
             receipt = worker_state.get("publication_receipt")
-            if receipt is not None:
-                if (
-                    not isinstance(receipt, dict)
-                    or receipt.get("execution_id") != str(migration.execution_id)
-                    or receipt.get("destination_path") != destination_path
-                    or receipt.get("staging_path") != staging_path
-                    or source_item.item_type != "file"
-                ):
-                    raise ValueError("Migration publication receipt is invalid")
+            if receipt is None:
+                await _prepare_publication_receipt(
+                    migration,
+                    rclone,
+                    status_json,
+                    source_item,
+                    source_items,
+                    destination_storage,
+                    destination_config_row,
+                    worker_state,
+                )
+                await add_outbox_event(
+                    session=session,
+                    event_type="dlm.migration.update",
+                    payload=_migration_to_dict(migration),
+                )
+                return
+            if not isinstance(receipt, dict) or not _validate_publication_receipt(
+                receipt, migration, source_item, destination_path, staging_path
+            ):
+                raise ValueError("Migration publication receipt is invalid")
+            publication_status = worker_state.get("publication_status")
+            if (
+                isinstance(publication_status, dict)
+                and publication_status.get("finished") is True
+                and publication_status.get("success") is False
+            ):
+                raise ValueError("Rclone reported that staged payload publication failed")
+            await asyncio.to_thread(
+                _verify_remote_tree,
+                rclone,
+                destination_config_row.config,
+                storage_root,
+                destination_path,
+                source_items,
+                source_item.UID,
+            )
+            if "version" not in receipt:
                 identity = await asyncio.to_thread(
                     _local_file_identity,
                     destination_config_row.config,
@@ -769,69 +1075,30 @@ async def _finish_migration(  # pylint: disable=too-many-branches,too-many-state
                 )
                 if identity is None or identity != receipt.get("identity"):
                     raise ValueError("Published destination no longer matches its ownership proof")
-            else:
-                await asyncio.to_thread(
-                    _verify_staging_tree,
-                    rclone,
+            elif receipt.get("stage_identity") is not None:
+                identity = await asyncio.to_thread(
+                    _local_file_identity,
                     destination_config_row.config,
                     storage_root,
-                    staging_path,
-                    source_items,
-                    source_item.UID,
+                    destination_path,
                 )
-                stage_identity = None
-                if source_item.item_type == "file":
-                    stage_identity = await asyncio.to_thread(
+                stage_identity = receipt["stage_identity"]
+                if identity is None or any(
+                    stage_identity.get(field) != identity.get(field)
+                    for field in ("device", "inode", "size", "mtime_ns")
+                ):
+                    raise ValueError("Published file no longer matches its ownership proof")
+                try:
+                    await asyncio.to_thread(
                         _local_file_identity,
                         destination_config_row.config,
                         storage_root,
                         staging_path,
                     )
-                await asyncio.to_thread(
-                    _publish_staged,
-                    rclone,
-                    destination_config_row.config,
-                    storage_root,
-                    destination_path,
-                    staging_path,
-                    source_item.item_type,
-                )
-                if stage_identity is not None:
-                    final_identity = await asyncio.to_thread(
-                        _local_file_identity,
-                        destination_config_row.config,
-                        storage_root,
-                        destination_path,
-                    )
-                    if final_identity is None or any(
-                        stage_identity[field] != final_identity[field]
-                        for field in ("device", "inode", "size", "mtime_ns")
-                    ):
-                        raise ValueError("Published file does not match the staged file identity")
-                    try:
-                        await asyncio.to_thread(
-                            _local_file_identity,
-                            destination_config_row.config,
-                            storage_root,
-                            staging_path,
-                        )
-                    except FileNotFoundError:
-                        pass
-                    else:
-                        raise ValueError("Staging file still exists after publication")
-                    receipt = {
-                        "execution_id": str(migration.execution_id),
-                        "destination_path": destination_path,
-                        "staging_path": staging_path,
-                        "identity": final_identity,
-                    }
-                    migration.job_status = {
-                        **status_json,
-                        "_dlm_worker": {**worker_state, "publication_receipt": receipt},
-                    }
-                    migration.complete = False
-                    migration.completion_date = None
-                    return
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise ValueError("Staging file still exists after publication")
         except (OSError, RcloneException, RuntimeError, TypeError, ValueError) as exc:
             logger.exception(
                 "Publication of migration %s requires reconciliation", migration.migration_id
@@ -843,9 +1110,13 @@ async def _finish_migration(  # pylint: disable=too-many-branches,too-many-state
             migration.completion_date = None
             success = False
         if success:
+            if destination_storage is None:
+                raise ValueError("Destination storage disappeared during publication")
             await _create_destination_tree(
                 session, migration, source_item, destination_storage, source_items, source_edges
             )
+            migration.complete = True
+            migration.completion_date = datetime.now()
     else:
         await _cleanup_partial_destination(session, migration, rclone)
         if not status_json.get("reconciliation_required"):
@@ -901,12 +1172,12 @@ async def _migration_ids(session_factory, worker_id: str, after_id: int = 0) -> 
 
 
 def _has_matching_publication_receipt(migration: Migration, status: dict) -> bool:
-    """Identify a successful, committed receipt eligible for file-identity verification."""
+    """Identify durable publication evidence that can be verified without a new move."""
     worker_state = status.get("_dlm_worker")
     receipt = worker_state.get("publication_receipt") if isinstance(worker_state, dict) else None
     if not isinstance(worker_state, dict) or not isinstance(receipt, dict):
         return False
-    return (
+    matches = (
         status.get("finished") is True
         and status.get("success") is True
         and status.get("reconciliation_required") is not True
@@ -916,8 +1187,17 @@ def _has_matching_publication_receipt(migration: Migration, status: dict) -> boo
         and isinstance(worker_state.get("staging_path"), str)
         and receipt.get("execution_id") == str(migration.execution_id)
         and receipt.get("staging_path") == worker_state["staging_path"]
-        and isinstance(receipt.get("destination_path"), str)
-        and isinstance(receipt.get("identity"), dict)
+        and receipt.get("destination_path") == migration.destination_path
+    )
+    if not matches:
+        return False
+    if "version" not in receipt:
+        return isinstance(receipt.get("identity"), dict)
+    return (
+        receipt.get("version") == 1
+        and migration.destination_uid is not None
+        and receipt.get("destination_uid") == str(migration.destination_uid)
+        and receipt.get("source_uid") == str(migration.uid)
     )
 
 
@@ -940,6 +1220,26 @@ async def _recover_owned_migrations(session_factory, rclone: Rclone, worker_id: 
             for migration in migrations:
                 status = dict(migration.job_status or {})
                 if _has_matching_publication_receipt(migration, status):
+                    worker_state = dict(status["_dlm_worker"])
+                    receipt = worker_state["publication_receipt"]
+                    if (
+                        "version" not in receipt
+                        or worker_state.get("publication_submission_pending") is True
+                        or worker_state.get("publication_job_id") is not None
+                    ):
+                        worker_state["publication_recovery_pending"] = True
+                        status["_dlm_worker"] = worker_state
+                        migration.job_status = status
+                    continue
+                worker_state = status.get("_dlm_worker", {})
+                if (
+                    status.get("finished") is True
+                    and status.get("success") is True
+                    and status.get("reconciliation_required") is not True
+                    and isinstance(worker_state, dict)
+                    and worker_state.get("publication_pending") is True
+                    and worker_state.get("publication_receipt") is None
+                ):
                     continue
                 if migration.execution_id is not None:
                     status["previous_execution_id"] = str(migration.execution_id)
@@ -951,6 +1251,50 @@ async def _recover_owned_migrations(session_factory, rclone: Rclone, worker_id: 
                 )
                 migration.job_status = status
             return len(migrations)
+
+
+async def _reconcile_orphaned_migrations(session_factory, lease: _WorkerLease, worker_id: str) -> int:
+    """Quarantine jobs whose owning worker no longer holds its PostgreSQL lease."""
+    async with session_factory() as session:
+        async with session.begin():
+            migrations = (
+                await session.scalars(
+                    select(Migration)
+                    .where(
+                        Migration.complete.is_(False),
+                        or_(Migration.host_id.is_(None), Migration.host_id != worker_id),
+                        or_(Migration.job_id.is_not(None), Migration.execution_id.is_not(None)),
+                        Migration.job_status["reconciliation_required"].as_boolean().is_not(True),
+                    )
+                    .order_by(Migration.date)
+                    .with_for_update(skip_locked=True)
+                )
+            ).all()
+            reconciled = 0
+            for migration in migrations:
+                owner_id = migration.host_id
+                if owner_id is not None and await lease.owner_is_live(owner_id):
+                    continue
+                status = dict(migration.job_status or {})
+                owner_description = (
+                    "no worker owner" if owner_id is None else f"worker {owner_id!r}"
+                )
+                status.update(
+                    reconciliation_required=True,
+                    error=(
+                        f"Migration owner {owner_description} is not active. Do not poll its "
+                        "Rclone job from another process; inspect the payload and manually "
+                        "reconcile this migration."
+                    ),
+                )
+                migration.job_status = status
+                await add_outbox_event(
+                    session=session,
+                    event_type="dlm.migration.update",
+                    payload=_migration_to_dict(migration),
+                )
+                reconciled += 1
+            return reconciled
 
 
 # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-return-statements
@@ -1043,13 +1387,133 @@ async def _handle_remote_failure(
     return True
 
 
+def _is_unknown_rclone_job(exc: RcloneException) -> bool:
+    """Recognize only Rclone's explicit unknown-job response as non-retryable."""
+    message = str(exc).lower()
+    return "job" in message and "not found" in message
+
+
+async def _dispatch_publication(
+    session: AsyncSession,
+    migration: Migration,
+    rclone: Rclone,
+    migration_id: int,
+    status_json: dict,
+    stats_json: dict | None,
+    worker_state: dict,
+) -> bool | _PublicationSubmission:
+    """Submit or poll a publication without blocking polling of other Rclone jobs."""
+    receipt = worker_state.get("publication_receipt")
+    if (
+        receipt is None
+        or worker_state.get("publication_recovery_pending") is True
+        or worker_state.get("publication_submission_pending") is True
+    ):
+        await _finish_migration(
+            session, migration, rclone, status_json, stats_json, success=True
+        )
+        return True
+
+    source_item = await _lock_source_item(session, migration)
+    destination_path = migration.destination_path or (
+        source_item.uri if source_item is not None else ""
+    )
+    staging_path = worker_state.get("staging_path")
+    if (
+        source_item is None
+        or not isinstance(receipt, dict)
+        or not isinstance(staging_path, str)
+        or not _validate_publication_receipt(
+            receipt, migration, source_item, destination_path, staging_path
+        )
+    ):
+        await _finish_migration(
+            session, migration, rclone, status_json, stats_json, success=True
+        )
+        return True
+
+    publication_job_id = worker_state.get("publication_job_id")
+    publication_execution_id = worker_state.get("publication_execution_id")
+    if publication_job_id is None:
+        destination_storage = await session.scalar(
+            select(Storage).where(Storage.storage_id == migration.destination_storage_id)
+        )
+        if destination_storage is None:
+            await _finish_migration(
+                session, migration, rclone, status_json, stats_json, success=True
+            )
+            return True
+        destination_config_row = await _load_destination_config(session, migration)
+        publication_execution_id = uuid.uuid4()
+        worker_state = {
+            **worker_state,
+            "publication_execution_id": str(publication_execution_id),
+            "publication_submission_pending": True,
+        }
+        migration.job_status = {**status_json, "_dlm_worker": worker_state}
+        return _PublicationSubmission(
+            execution_id=publication_execution_id,
+            arguments=(
+                destination_config_row.config,
+                destination_storage.root_directory or "/",
+                destination_path,
+                staging_path,
+                source_item.item_type,
+                str(publication_execution_id),
+            ),
+        )
+
+    if (
+        not isinstance(publication_job_id, int)
+        or isinstance(publication_job_id, bool)
+        or not isinstance(publication_execution_id, str)
+    ):
+        await _finish_migration(
+            session, migration, rclone, status_json, stats_json, success=True
+        )
+        return True
+    try:
+        publication_status = await asyncio.to_thread(
+            rclone.rpc, "job/status", jobid=publication_job_id
+        )
+        if not isinstance(publication_status.get("finished"), bool):
+            raise ValueError(f"Rclone job {publication_job_id} returned an invalid status")
+    except RcloneException as exc:
+        if _is_unknown_rclone_job(exc):
+            logger.warning(
+                "Publication job %s for migration %s is no longer known; verifying its payload",
+                publication_job_id,
+                migration_id,
+            )
+            await _finish_migration(
+                session, migration, rclone, status_json, stats_json, success=True
+            )
+            return True
+        logger.exception("Failed to poll publication job %s", publication_job_id)
+        return False
+    except (OSError, RuntimeError, TypeError, ValueError):
+        logger.exception("Failed to poll publication job %s", publication_job_id)
+        return False
+
+    if not publication_status["finished"]:
+        worker_state = {**worker_state, "publication_status": publication_status}
+        migration.job_status = {**status_json, "_dlm_worker": worker_state}
+        return True
+    worker_state = {**worker_state, "publication_status": publication_status}
+    migration.job_status = {**status_json, "_dlm_worker": worker_state}
+    await _finish_migration(
+        session, migration, rclone, migration.job_status, stats_json, success=True
+    )
+    return True
+
+
 async def _dispatch_active_job(
     session: AsyncSession,
     migration: Migration,
     rclone: Rclone,
     worker_id: str,
     migration_id: int,
-) -> bool | tuple[uuid.UUID, tuple[Any, ...]]:
+) -> bool | tuple[uuid.UUID, tuple[Any, ...]] | _PublicationSubmission:
     """Poll a claimed job, retry it when allowed, or persist its terminal state."""
     if migration.execution_id is None:
         await _finish_migration(
@@ -1066,8 +1530,24 @@ async def _dispatch_active_job(
         )
         return True
 
-    worker_state = (migration.job_status or {}).get("_dlm_worker", {})
     stored_status = migration.job_status or {}
+    worker_state = stored_status.get("_dlm_worker", {})
+    if not isinstance(worker_state, dict):
+        worker_state = {}
+    if (
+        stored_status.get("finished") is True
+        and stored_status.get("success") is True
+        and worker_state.get("publication_pending") is True
+    ):
+        return await _dispatch_publication(
+            session,
+            migration,
+            rclone,
+            migration_id,
+            stored_status,
+            migration.job_stats,
+            worker_state,
+        )
     if stored_status.get("finished") is True:
         status_json, stats_json = stored_status, migration.job_stats
     else:
@@ -1078,7 +1558,31 @@ async def _dispatch_active_job(
                 migration.job_id,
                 str(migration.execution_id),
             )
-        except (RcloneException, OSError, RuntimeError, TypeError, ValueError):
+        except RcloneException as exc:
+            if _is_unknown_rclone_job(exc):
+                status_json = {
+                    **stored_status,
+                    "reconciliation_required": True,
+                    "error": (
+                        f"Rclone no longer knows job {migration.job_id}; the payload must "
+                        "be inspected and manually reconciled."
+                    ),
+                    "_dlm_worker": worker_state,
+                }
+                migration.job_status = status_json
+                await add_outbox_event(
+                    session=session,
+                    event_type="dlm.migration.update",
+                    payload=_migration_to_dict(migration),
+                )
+                return True
+            logger.exception(
+                "Failed to poll Rclone job %s for migration %s",
+                migration.job_id,
+                migration_id,
+            )
+            return False
+        except (OSError, RuntimeError, TypeError, ValueError):
             logger.exception(
                 "Failed to poll Rclone job %s for migration %s",
                 migration.job_id,
@@ -1199,7 +1703,16 @@ async def _dispatch_migration(
                     session, migration, rclone, worker_id
                 )
 
-    if submission is not None:
+    if isinstance(submission, _PublicationSubmission):
+        await _submit_claimed_publication(
+            session_factory,
+            migration_id,
+            rclone,
+            worker_id,
+            submission.execution_id,
+            submission.arguments,
+        )
+    elif submission is not None:
         execution_id, copy_arguments = submission
         await _submit_claimed_copy(
             session_factory, migration_id, rclone, worker_id, execution_id, copy_arguments
@@ -1335,7 +1848,9 @@ async def _dispatch_queued_migration(  # pylint: disable=too-many-branches,too-m
         await asyncio.to_thread(
             rclone.rpc,
             "config/create",
-            **_copy_backend_config(destination_config_data),
+            **_copy_backend_config(
+                destination_config_data, preserve_empty_dirs=source_item.item_type == "container"
+            ),
         )
         if not worker_state.get("staging_path"):
             # Never adopt a leftover stage without a persisted owner record.
@@ -1355,6 +1870,8 @@ async def _dispatch_queued_migration(  # pylint: disable=too-many-branches,too-m
                 )
         worker_state.update(
             staging_path=stage_path,
+            destination_uid=str(migration.destination_uid),
+            item_type=source_item.item_type,
             retry_enabled=_remote_retry_enabled(source_config_data, destination_config_data),
             retry_count=worker_state.get("retry_count", 0),
         )
@@ -1455,6 +1972,57 @@ async def _submit_claimed_copy(
                 migration.job_status = {"finished": False, "_dlm_worker": worker_state}
 
 
+async def _submit_claimed_publication(
+    session_factory,
+    migration_id: int,
+    rclone: Rclone,
+    worker_id: str,
+    execution_id: uuid.UUID,
+    publication_arguments: tuple[Any, ...],
+) -> None:
+    """Submit a committed publication claim, then persist its Rclone job ID."""
+    try:
+        job_id, command = await asyncio.to_thread(
+            _publish_staged, rclone, *publication_arguments
+        )
+    except (RcloneException, OSError, RuntimeError, TypeError, ValueError) as exc:
+        logger.exception("Failed to submit publication for migration %s", migration_id)
+        job_id = None
+        command = None
+        submission_error = str(exc)
+    else:
+        submission_error = None
+
+    async with session_factory() as session:
+        async with session.begin():
+            migration = await session.scalar(
+                select(Migration)
+                .where(
+                    Migration.migration_id == migration_id,
+                    Migration.complete.is_(False),
+                    Migration.host_id == worker_id,
+                )
+                .with_for_update()
+            )
+            if migration is None:
+                logger.error("Publication claim for migration %s changed", migration_id)
+                return
+            status = dict(migration.job_status or {})
+            worker_state = dict(status.get("_dlm_worker", {}))
+            if worker_state.get("publication_execution_id") != str(execution_id):
+                logger.error("Publication claim for migration %s changed", migration_id)
+                return
+            worker_state.pop("publication_submission_pending", None)
+            if submission_error is not None:
+                worker_state["publication_recovery_pending"] = True
+                worker_state["publication_submission_error"] = submission_error
+            else:
+                worker_state["publication_job_id"] = job_id
+                worker_state["publication_command"] = command
+            status["_dlm_worker"] = worker_state
+            migration.job_status = status
+
+
 async def _run_worker_iteration(
     session_factory, rclone: Rclone, worker_id: str, after_id: int
 ) -> int:
@@ -1462,7 +2030,8 @@ async def _run_worker_iteration(
     migration_ids = await _migration_ids(session_factory, worker_id, after_id)
     if not migration_ids and after_id:
         migration_ids = await _migration_ids(session_factory, worker_id)
-    for migration_id in migration_ids:
+
+    async def dispatch(migration_id: int) -> None:
         try:
             await _dispatch_migration(session_factory, migration_id, rclone, worker_id)
         except (
@@ -1475,6 +2044,8 @@ async def _run_worker_iteration(
             RuntimeError,
         ):
             logger.exception("Failed to process migration %s", migration_id)
+
+    await asyncio.gather(*(dispatch(migration_id) for migration_id in migration_ids))
     return migration_ids[-1] if migration_ids else 0
 
 
@@ -1501,9 +2072,11 @@ async def run_worker() -> None:
         future=True,
     )
     logger.info("Starting Rclone migration worker %s", worker_id)
+    lease = None
     recovery_complete = False
     last_migration_id = 0
     try:
+        lease = await _WorkerLease.acquire(engine, worker_id)
         while True:
             try:
                 if not recovery_complete:
@@ -1516,6 +2089,14 @@ async def run_worker() -> None:
                         worker_id,
                     )
                     recovery_complete = True
+                orphaned_count = await _reconcile_orphaned_migrations(
+                    session_factory, lease, worker_id
+                )
+                if orphaned_count:
+                    logger.warning(
+                        "Flagged %s migrations owned by workers without a live lease",
+                        orphaned_count,
+                    )
                 last_migration_id = await _run_worker_iteration(
                     session_factory, rclone, worker_id, last_migration_id
                 )
@@ -1531,8 +2112,14 @@ async def run_worker() -> None:
                 logger.exception("Unexpected migration worker failure")
             await asyncio.sleep(poll_interval)
     finally:
-        await engine.dispose()
-        rclone.close()
+        try:
+            if lease is not None:
+                await lease.close()
+        finally:
+            try:
+                await engine.dispose()
+            finally:
+                rclone.close()
 
 
 def main() -> None:

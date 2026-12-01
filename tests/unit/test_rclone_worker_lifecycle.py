@@ -25,8 +25,8 @@ class _Transaction:
 
 
 @pytest.mark.asyncio
-async def test_successful_job_persists_publication_intent_before_publish(monkeypatch):
-    """A completed copy is recorded before publication is attempted."""
+async def test_successful_job_persists_publication_pending_before_preparing_receipt(monkeypatch):
+    """A completed copy commits its publication phase before touching the destination."""
     worker_state = {
         "staging_path": "/destination/file.stage",
         "source_fingerprint": "source-digest",
@@ -102,12 +102,174 @@ async def test_successful_job_persists_publication_intent_before_publish(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_publication_receipt_is_prepared_before_any_move(monkeypatch):
+    """The committed receipt records owned staging and an absent destination."""
+    source = DataItem(UID=uuid.uuid4(), uri="/source", item_type="container")
+    destination_uid = uuid.uuid4()
+    migration = SimpleNamespace(
+        execution_id=uuid.uuid4(),
+        destination_uid=destination_uid,
+        destination_path="/destination",
+        job_status=None,
+        complete=True,
+        completion_date=None,
+    )
+    storage = SimpleNamespace(root_directory="/")
+    config = SimpleNamespace(config={"name": "destination", "type": "s3", "parameters": {}})
+    calls = []
+
+    class Rclone:
+        """Return an absent final destination and record RPCs."""
+
+        def rpc(self, method, **parameters):
+            calls.append((method, parameters))
+            return {"item": None} if method == "operations/stat" else {}
+
+    def verify(*_args):
+        calls.append(("verify_staging_tree", {}))
+
+    monkeypatch.setattr(rclone_worker, "_verify_staging_tree", verify)
+    worker_state = {
+        "publication_pending": True,
+        "staging_path": rclone_worker._migration_stage_path(
+            "/destination", destination_uid
+        ),
+    }
+    status = {"finished": True, "success": True, "_dlm_worker": worker_state}
+
+    await rclone_worker._prepare_publication_receipt(
+        migration,
+        Rclone(),
+        status,
+        source,
+        {source.UID: source},
+        storage,
+        config,
+        worker_state,
+    )
+
+    receipt = migration.job_status["_dlm_worker"]["publication_receipt"]
+    assert receipt["destination_uid"] == str(destination_uid)
+    assert receipt["source_uid"] == str(source.UID)
+    assert receipt["staging_path"] == worker_state["staging_path"]
+    assert migration.complete is False
+    assert [method for method, _ in calls] == [
+        "verify_staging_tree",
+        "config/create",
+        "operations/stat",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_publication_claim_submits_move_asynchronously(monkeypatch):
+    """A committed publication claim launches an Rclone job instead of blocking."""
+    source_uid = uuid.uuid4()
+    destination_uid = uuid.uuid4()
+    execution_id = uuid.uuid4()
+    stage = rclone_worker._migration_stage_path("/destination", destination_uid)
+    source = DataItem(UID=source_uid, uri="/source", item_type="file")
+    migration = SimpleNamespace(
+        migration_id=1,
+        complete=False,
+        host_id="worker-1",
+        execution_id=execution_id,
+        uid=source_uid,
+        destination_uid=destination_uid,
+        destination_path="/destination",
+        destination_storage_id=uuid.uuid4(),
+        job_status={
+            "finished": True,
+            "success": True,
+            "_dlm_worker": {
+                "publication_pending": True,
+                "staging_path": stage,
+                "publication_receipt": {
+                    "version": 1,
+                    "execution_id": str(execution_id),
+                    "destination_uid": str(destination_uid),
+                    "source_uid": str(source_uid),
+                    "item_type": "file",
+                    "destination_path": "/destination",
+                    "staging_path": stage,
+                    "stage_identity": None,
+                },
+            },
+        },
+    )
+    storage = SimpleNamespace(root_directory="/")
+    config = SimpleNamespace(config={"name": "destination", "type": "sftp", "parameters": {}})
+
+    class Session:
+        """Return destination storage for a publication claim."""
+
+        async def scalar(self, _statement):
+            return storage
+
+    class PublicationSession:
+        """Return the migration while persisting a submitted job ID."""
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        def begin(self):
+            return _Transaction()
+
+        async def scalar(self, _statement):
+            return migration
+
+    async def load_destination_config(*_args):
+        return config
+
+    async def return_source(*_args):
+        return source
+
+    monkeypatch.setattr(rclone_worker, "_lock_source_item", return_source)
+    monkeypatch.setattr(rclone_worker, "_load_destination_config", load_destination_config)
+    monkeypatch.setattr(rclone_worker, "_publish_staged", lambda *_args: (42, "sync/move async"))
+
+    claim = await rclone_worker._dispatch_publication(
+        Session(),
+        migration,
+        object(),
+        migration.migration_id,
+        migration.job_status,
+        None,
+        migration.job_status["_dlm_worker"],
+    )
+    assert isinstance(claim, rclone_worker._PublicationSubmission)
+    worker_state = migration.job_status["_dlm_worker"]
+    assert worker_state["publication_submission_pending"] is True
+    assert claim.arguments[-1] == str(claim.execution_id)
+
+    def session_factory():
+        return PublicationSession()
+
+    await rclone_worker._submit_claimed_publication(
+        session_factory,
+        migration.migration_id,
+        object(),
+        "worker-1",
+        claim.execution_id,
+        claim.arguments,
+    )
+
+    assert migration.job_status["_dlm_worker"]["publication_job_id"] == 42
+    assert "publication_submission_pending" not in migration.job_status["_dlm_worker"]
+
+
+@pytest.mark.asyncio
 async def test_publication_error_requires_reconciliation(monkeypatch):
     """A failed publication may have changed remote storage and must not be terminal."""
     source = DataItem(UID=uuid.uuid4(), uri="/source", item_type="file")
     migration = SimpleNamespace(
         migration_id=1,
         destination_storage_id=uuid.uuid4(),
+        destination_uid=uuid.uuid4(),
+        uid=source.UID,
+        execution_id=uuid.uuid4(),
         destination_path="/destination",
         job_status=None,
         job_stats=None,
@@ -143,21 +305,25 @@ async def test_publication_error_requires_reconciliation(monkeypatch):
     async def add_event(**kwargs):
         events.append(kwargs)
 
-    def fail_publication(*_args):
-        raise embedded_rclone.RcloneException({"error": "connection lost during move"}, 500)
+    def fail_staging_verification(*_args):
+        raise embedded_rclone.RcloneException(
+            {"error": "connection lost during verification"}, 500
+        )
 
     monkeypatch.setattr(rclone_worker, "_lock_source_item", lock_source)
     monkeypatch.setattr(rclone_worker, "_load_destination_config", load_destination_config)
     monkeypatch.setattr(rclone_worker, "_validated_source_snapshot", validate_snapshot)
     monkeypatch.setattr(rclone_worker, "_verify_staging_tree", lambda *_args: None)
-    monkeypatch.setattr(rclone_worker, "_publish_staged", fail_publication)
+    monkeypatch.setattr(rclone_worker, "_verify_staging_tree", fail_staging_verification)
     monkeypatch.setattr(rclone_worker, "add_outbox_event", add_event)
     monkeypatch.setattr(rclone_worker, "_migration_to_dict", lambda item: dict(item.job_status))
     status = {
         "finished": True,
         "success": True,
         "_dlm_worker": {
-            "staging_path": "/stage",
+            "staging_path": rclone_worker._migration_stage_path(
+                "/destination", migration.destination_uid
+            ),
             "source_fingerprint": "digest",
             "source_tree_fingerprint": "tree",
         },
@@ -169,17 +335,23 @@ async def test_publication_error_requires_reconciliation(monkeypatch):
     assert migration.completion_date is None
     assert migration.job_status["success"] is False
     assert migration.job_status["reconciliation_required"] is True
-    assert "connection lost" in migration.job_status["error"]
+    assert "connection lost during verification" in migration.job_status["error"]
     assert len(events) == 1
 
 
 @pytest.mark.asyncio
-async def test_successful_copy_publishes_verified_snapshot(monkeypatch):
-    """A successful copy publishes and finalizes its verified snapshot."""
+async def test_committed_publication_receipt_verifies_payload_before_creating_tree(monkeypatch):
+    """A receipt can finalize an already moved payload without moving it again."""
     source = DataItem(UID=uuid.uuid4(), uri="/source", item_type="container")
+    destination_uid = uuid.uuid4()
+    execution_id = uuid.uuid4()
+    staging_path = rclone_worker._migration_stage_path("/destination", destination_uid)
     migration = SimpleNamespace(
         migration_id=1,
         destination_storage_id=uuid.uuid4(),
+        destination_uid=destination_uid,
+        uid=source.UID,
+        execution_id=execution_id,
         destination_path="/destination",
         job_status=None,
         job_stats=None,
@@ -219,32 +391,43 @@ async def test_successful_copy_publishes_verified_snapshot(monkeypatch):
         pass
 
     def verify(*_args):
-        calls.append("verify_staging_tree")
-
-    def publish(*_args):
-        calls.append("publish_staged")
+        calls.append("verify_published_tree")
 
     monkeypatch.setattr(rclone_worker, "_lock_source_item", lock_source)
     monkeypatch.setattr(rclone_worker, "_load_destination_config", load_destination_config)
     monkeypatch.setattr(rclone_worker, "_validated_source_snapshot", validate_snapshot)
-    monkeypatch.setattr(rclone_worker, "_verify_staging_tree", verify)
-    monkeypatch.setattr(rclone_worker, "_publish_staged", publish)
+    monkeypatch.setattr(rclone_worker, "_verify_remote_tree", verify)
     monkeypatch.setattr(rclone_worker, "_create_destination_tree", create_tree)
     monkeypatch.setattr(rclone_worker, "add_outbox_event", add_event)
     monkeypatch.setattr(rclone_worker, "_migration_to_dict", lambda item: dict(item.job_status))
+    monkeypatch.setattr(
+        rclone_worker,
+        "_publish_staged",
+        lambda *_args: pytest.fail("a committed receipt must not move payload again"),
+    )
+    worker_state = {
+        "publication_pending": True,
+        "staging_path": staging_path,
+        "publication_receipt": {
+            "version": 1,
+            "execution_id": str(execution_id),
+            "destination_uid": str(destination_uid),
+            "source_uid": str(source.UID),
+            "item_type": "container",
+            "destination_path": "/destination",
+            "staging_path": staging_path,
+            "stage_identity": None,
+        },
+    }
     status = {
         "finished": True,
         "success": True,
-        "_dlm_worker": {
-            "staging_path": "/stage",
-            "source_fingerprint": "bytes",
-            "source_tree_fingerprint": "original",
-        },
+        "_dlm_worker": worker_state,
     }
 
     await rclone_worker._finish_migration(Session(), migration, None, status, None, success=True)
 
-    assert calls == ["verify_staging_tree", "publish_staged", "create_destination_tree"]
+    assert calls == ["verify_published_tree", "create_destination_tree"]
     assert migration.complete is True
     assert migration.job_status["success"] is True
 
