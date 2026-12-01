@@ -5,7 +5,7 @@ build-backend = "poetry.core.masonry.api"
 [tool.poetry]
 include = ["MANIFEST.skao.int"]
 name = "ska_data_lifecycle"
-version = "2.5.0"
+version = "2.5.1"
 description = "Services for managing the lifecycle of SKA data products"
 authors = [
     "Andreas Wicenec <andreas.wicenec@icrar.org>",

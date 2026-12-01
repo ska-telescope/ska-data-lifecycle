@@ -50,9 +50,9 @@ author = "SKA Observatory"
 # built documents.
 #
 # The short X.Y.Z version.
-version = "2.5.0"
+version = "2.5.1"
 # The full version, including alpha/beta/rc pre-release tags.
-release = "2.5.0"
+release = "2.5.1"
 
 # -- General configuration ------------------------------------------------
 
