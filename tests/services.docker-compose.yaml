@@ -88,6 +88,10 @@ services:
       - |
         mkdir -p /keys
         SSH_KEY_ALLOWED_GROUP=1000 ensure-rclone-ssh-key /keys
+        if [ -d /keys/.generated-key-pair ]; then
+          chown 0:1000 /keys/.generated-key-pair
+          chmod 750 /keys/.generated-key-pair
+        fi
         chown 0:1000 /keys/id_rsa
         chmod 640 /keys/id_rsa
         chmod 644 /keys/id_rsa.pub
