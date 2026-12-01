@@ -556,6 +556,78 @@ def _verify_staging_tree(  # pylint: disable=too-many-branches
     )
 
 
+def _expected_remote_tree_paths(
+    source_items: dict[uuid.UUID, DataItem], root_uri: str
+) -> tuple[set[str], set[str]]:
+    """Build the expected file and directory paths from the source snapshot."""
+    expected_files = set()
+    expected_dirs = {""}
+    for item in source_items.values():
+        relative = _destination_uri(item.uri, root_uri, ".")
+        relative = "" if relative == "." else relative
+        if item.item_type == "file":
+            expected_files.add(relative)
+        else:
+            expected_dirs.add(relative)
+        parent = posixpath.dirname(relative)
+        while parent and parent not in expected_dirs:
+            expected_dirs.add(parent)
+            parent = posixpath.dirname(parent)
+    return expected_files, expected_dirs
+
+
+def _record_remote_tree_entry(
+    entry: Any,
+    directory: str,
+    expected_files: set[str],
+    expected_dirs: set[str],
+    found_files: set[str],
+    found_dirs: set[str],
+) -> str | None:
+    """Validate an Rclone listing entry and return its child directory if any."""
+    if not isinstance(entry, dict):
+        raise ValueError("Rclone returned an invalid staging entry")
+    name, is_dir = entry.get("Name"), entry.get("IsDir")
+    if not isinstance(name, str) or name in {"", ".", ".."} or "/" in name:
+        raise ValueError("Rclone returned an unsafe staging entry")
+    if not isinstance(is_dir, bool):
+        raise ValueError("Rclone returned a staging entry without a type")
+    relative = posixpath.join(directory, name)
+    if is_dir:
+        if relative in found_dirs or relative not in expected_dirs:
+            raise ValueError(f"Unexpected staged directory {relative!r}")
+        found_dirs.add(relative)
+        return relative
+    if relative in found_files or relative not in expected_files:
+        raise ValueError(f"Unexpected staged file {relative!r}")
+    found_files.add(relative)
+    return None
+
+
+def _remote_child_directories(
+    rclone: RcloneRPCClient,
+    stage_fs: str,
+    directory: str,
+    expected_files: set[str],
+    expected_dirs: set[str],
+    found_files: set[str],
+    found_dirs: set[str],
+) -> list[str]:
+    """List and validate one remote directory, returning its child directories."""
+    result = rclone.rpc("operations/list", fs=stage_fs, remote=directory, opt={"noModTime": True})
+    entries = result.get("list")
+    if not isinstance(entries, list):
+        raise ValueError("Rclone returned an invalid staging listing")
+    children = []
+    for entry in entries:
+        child = _record_remote_tree_entry(
+            entry, directory, expected_files, expected_dirs, found_files, found_dirs
+        )
+        if child is not None:
+            children.append(child)
+    return children
+
+
 def _verify_remote_tree(  # pylint: disable=too-many-branches
     rclone: RcloneRPCClient,
     destination_config: dict,
@@ -582,49 +654,24 @@ def _verify_remote_tree(  # pylint: disable=too-many-branches
         raise ValueError("Remote tree root is missing or has the wrong type")
     if root.item_type == "file":
         return
-    expected_files = set()
-    expected_dirs = {""}
-    for item in source_items.values():
-        relative = _destination_uri(item.uri, root.uri, ".")
-        relative = "" if relative == "." else relative
-        if item.item_type == "file":
-            expected_files.add(relative)
-        else:
-            expected_dirs.add(relative)
-        parent = posixpath.dirname(relative)
-        while parent and parent not in expected_dirs:
-            expected_dirs.add(parent)
-            parent = posixpath.dirname(parent)
+    expected_files, expected_dirs = _expected_remote_tree_paths(source_items, root.uri)
     found_files = set()
     found_dirs = {""}
     pending = [""]
     stage_fs = f"{fs}{_storage_remote_path(storage_root, remote_uri)}"
     while pending:
         directory = pending.pop()
-        result = rclone.rpc(
-            "operations/list", fs=stage_fs, remote=directory, opt={"noModTime": True}
+        pending.extend(
+            _remote_child_directories(
+                rclone,
+                stage_fs,
+                directory,
+                expected_files,
+                expected_dirs,
+                found_files,
+                found_dirs,
+            )
         )
-        entries = result.get("list")
-        if not isinstance(entries, list):
-            raise ValueError("Rclone returned an invalid staging listing")
-        for entry in entries:
-            if not isinstance(entry, dict):
-                raise ValueError("Rclone returned an invalid staging entry")
-            name, is_dir = entry.get("Name"), entry.get("IsDir")
-            if not isinstance(name, str) or name in {"", ".", ".."} or "/" in name:
-                raise ValueError("Rclone returned an unsafe staging entry")
-            if not isinstance(is_dir, bool):
-                raise ValueError("Rclone returned a staging entry without a type")
-            relative = posixpath.join(directory, name)
-            if is_dir:
-                if relative in found_dirs or relative not in expected_dirs:
-                    raise ValueError(f"Unexpected staged directory {relative!r}")
-                found_dirs.add(relative)
-                pending.append(relative)
-            else:
-                if relative in found_files or relative not in expected_files:
-                    raise ValueError(f"Unexpected staged file {relative!r}")
-                found_files.add(relative)
     if found_files != expected_files or found_dirs != expected_dirs:
         raise ValueError("Staged payload does not match the source snapshot")
 
@@ -985,6 +1032,78 @@ def _validate_publication_receipt(
     )
 
 
+async def _verify_local_publication_identity(
+    destination_config: dict,
+    storage_root: str,
+    destination_path: str,
+    staging_path: str,
+    receipt: dict,
+) -> None:
+    """Verify local file ownership evidence when the receipt contains it."""
+    if "version" not in receipt:
+        identity = await asyncio.to_thread(
+            _local_file_identity, destination_config, storage_root, destination_path
+        )
+        if identity is None or identity != receipt.get("identity"):
+            raise ValueError("Published destination no longer matches its ownership proof")
+    elif receipt.get("stage_identity") is not None:
+        identity = await asyncio.to_thread(
+            _local_file_identity, destination_config, storage_root, destination_path
+        )
+        stage_identity = receipt["stage_identity"]
+        if identity is None or any(
+            stage_identity.get(field) != identity.get(field)
+            for field in ("device", "inode", "size", "mtime_ns")
+        ):
+            raise ValueError("Published file no longer matches its ownership proof")
+        try:
+            await asyncio.to_thread(
+                _local_file_identity, destination_config, storage_root, staging_path
+            )
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError("Staging file still exists after publication")
+
+
+async def _verify_publication(
+    rclone: Rclone,
+    migration: Migration,
+    source_item: DataItem,
+    source_items: dict[uuid.UUID, DataItem],
+    destination_config: dict,
+    storage_root: str,
+    destination_path: str,
+    staging_path: str,
+    worker_state: dict,
+    receipt: Any,
+) -> None:
+    """Validate publication receipt, remote tree, and any local ownership proof."""
+    if not isinstance(receipt, dict) or not _validate_publication_receipt(
+        receipt, migration, source_item, destination_path, staging_path
+    ):
+        raise ValueError("Migration publication receipt is invalid")
+    publication_status = worker_state.get("publication_status")
+    if (
+        isinstance(publication_status, dict)
+        and publication_status.get("finished") is True
+        and publication_status.get("success") is False
+    ):
+        raise ValueError("Rclone reported that staged payload publication failed")
+    await asyncio.to_thread(
+        _verify_remote_tree,
+        rclone,
+        destination_config,
+        storage_root,
+        destination_path,
+        source_items,
+        source_item.UID,
+    )
+    await _verify_local_publication_identity(
+        destination_config, storage_root, destination_path, staging_path, receipt
+    )
+
+
 async def _finish_migration(  # pylint: disable=too-many-branches,too-many-statements
     session: AsyncSession,
     migration: Migration,
@@ -1050,59 +1169,18 @@ async def _finish_migration(  # pylint: disable=too-many-branches,too-many-state
                 )
                 await _emit_migration_update(session, migration)
                 return
-            if not isinstance(receipt, dict) or not _validate_publication_receipt(
-                receipt, migration, source_item, destination_path, staging_path
-            ):
-                raise ValueError("Migration publication receipt is invalid")
-            publication_status = worker_state.get("publication_status")
-            if (
-                isinstance(publication_status, dict)
-                and publication_status.get("finished") is True
-                and publication_status.get("success") is False
-            ):
-                raise ValueError("Rclone reported that staged payload publication failed")
-            await asyncio.to_thread(
-                _verify_remote_tree,
+            await _verify_publication(
                 rclone,
+                migration,
+                source_item,
+                source_items,
                 destination_config_row.config,
                 storage_root,
                 destination_path,
-                source_items,
-                source_item.UID,
+                staging_path,
+                worker_state,
+                receipt,
             )
-            if "version" not in receipt:
-                identity = await asyncio.to_thread(
-                    _local_file_identity,
-                    destination_config_row.config,
-                    storage_root,
-                    destination_path,
-                )
-                if identity is None or identity != receipt.get("identity"):
-                    raise ValueError("Published destination no longer matches its ownership proof")
-            elif receipt.get("stage_identity") is not None:
-                identity = await asyncio.to_thread(
-                    _local_file_identity,
-                    destination_config_row.config,
-                    storage_root,
-                    destination_path,
-                )
-                stage_identity = receipt["stage_identity"]
-                if identity is None or any(
-                    stage_identity.get(field) != identity.get(field)
-                    for field in ("device", "inode", "size", "mtime_ns")
-                ):
-                    raise ValueError("Published file no longer matches its ownership proof")
-                try:
-                    await asyncio.to_thread(
-                        _local_file_identity,
-                        destination_config_row.config,
-                        storage_root,
-                        staging_path,
-                    )
-                except FileNotFoundError:
-                    pass
-                else:
-                    raise ValueError("Staging file still exists after publication")
         except (OSError, RcloneException, RuntimeError, TypeError, ValueError) as exc:
             logger.exception(
                 "Publication of migration %s requires reconciliation", migration.migration_id
@@ -1685,13 +1763,10 @@ async def _dispatch_migration(
     return True
 
 
-async def _dispatch_queued_migration(  # pylint: disable=too-many-branches,too-many-statements
-    session: AsyncSession,
-    migration: Migration,
-    rclone: Rclone,
-    worker_id: str,
-) -> _JobSubmission | None:
-    """Prepare a staged copy and persist an uncertain submission claim."""
+async def _queued_source_item(
+    session: AsyncSession, migration: Migration, rclone: Rclone
+) -> DataItem | None:
+    """Load a queued source and handle states that cannot start a copy."""
     source_item = None
     if migration.uid is not None:
         source_item = await session.scalar(
@@ -1706,15 +1781,15 @@ async def _dispatch_queued_migration(  # pylint: disable=too-many-branches,too-m
                 "error": "Source data item is missing after staging was prepared",
             }
             await _emit_migration_update(session, migration)
-            return None
-        await _finish_migration(
-            session,
-            migration,
-            rclone,
-            {"finished": True, "success": False, "error": "Source data item not found"},
-            None,
-            success=False,
-        )
+        else:
+            await _finish_migration(
+                session,
+                migration,
+                rclone,
+                {"finished": True, "success": False, "error": "Source data item not found"},
+                None,
+                success=False,
+            )
         return None
 
     worker_state = dict((migration.job_status or {}).get("_dlm_worker", {}))
@@ -1728,6 +1803,20 @@ async def _dispatch_queued_migration(  # pylint: disable=too-many-branches,too-m
             success=True,
         )
         return None
+    return source_item
+
+
+async def _dispatch_queued_migration(  # pylint: disable=too-many-branches,too-many-statements
+    session: AsyncSession,
+    migration: Migration,
+    rclone: Rclone,
+    worker_id: str,
+) -> _JobSubmission | None:
+    """Prepare a staged copy and persist an uncertain submission claim."""
+    source_item = await _queued_source_item(session, migration, rclone)
+    if source_item is None:
+        return None
+    worker_state = dict((migration.job_status or {}).get("_dlm_worker", {}))
 
     try:
         config_rows = await _load_copy_context(session, migration)
