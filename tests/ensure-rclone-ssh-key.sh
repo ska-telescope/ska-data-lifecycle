@@ -47,9 +47,18 @@ validate_pair() {
             ;;
     esac
 
-    validation_dir=$(mktemp -d)
-    cp "$candidate_private" "$validation_dir/id_rsa"
-    chmod 600 "$validation_dir/id_rsa"
+    validation_dir=$(mktemp -d) || {
+        echo "Unable to create temporary SSH key validation directory" >&2
+        return 1
+    }
+    cp "$candidate_private" "$validation_dir/id_rsa" || {
+        echo "Unable to stage SSH private key for validation" >&2
+        return 1
+    }
+    chmod 600 "$validation_dir/id_rsa" || {
+        echo "Unable to secure SSH private key validation copy" >&2
+        return 1
+    }
     if ! derived=$(ssh-keygen -y -P '' -f "$validation_dir/id_rsa" 2>/dev/null); then
         echo "Unable to validate SSH private key in $key_dir" >&2
         return 1

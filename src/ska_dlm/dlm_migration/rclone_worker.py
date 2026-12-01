@@ -46,6 +46,10 @@ _RETRY_BASE_SECONDS = 10
 _RETRY_MAX_SECONDS = 300
 
 
+class WorkerLeaseLost(RuntimeError):
+    """The worker no longer owns its database-fenced execution lease."""
+
+
 @dataclass(frozen=True)
 class _JobSubmission:
     """A committed claim for an asynchronous copy or publication job."""
@@ -55,13 +59,30 @@ class _JobSubmission:
     arguments: tuple[Any, ...]
 
 
+@dataclass(frozen=True)
+class _WorkerLeaseIdentity:
+    """Values that identify one exact PostgreSQL lease generation."""
+
+    lock_ids: tuple[int, int]
+    owner_id: str
+    backend_pid: int
+
+
 class _WorkerLease:
     """Hold a PostgreSQL advisory lock for one worker process."""
 
-    def __init__(self, engine, connection, lock_id: int):
+    def __init__(self, engine, connection, identity: _WorkerLeaseIdentity):
         self._engine = engine
         self._connection = connection
-        self._lock_id = lock_id
+        self._identity = identity
+        self._connection_lock = asyncio.Lock()
+        self._lost = False
+        self._closed = False
+
+    @property
+    def owner_id(self) -> str:
+        """Return the unique owner ID for this lease generation."""
+        return self._identity.owner_id
 
     @staticmethod
     def _key_for_worker(worker_id: str) -> int:
@@ -71,19 +92,46 @@ class _WorkerLease:
     @classmethod
     async def acquire(cls, engine, worker_id: str) -> "_WorkerLease":
         """Acquire the worker's PostgreSQL advisory lock."""
-        lock_id = cls._key_for_worker(worker_id)
+        owner_id = f"{worker_id}:{uuid.uuid4().hex}"
+        lock_ids = (cls._key_for_worker(worker_id), cls._key_for_worker(owner_id))
         connection = await engine.connect()
         try:
-            acquired = await connection.scalar(
-                text("SELECT pg_try_advisory_lock(:lock_id)"), {"lock_id": lock_id}
+            stable_lock_acquired = await connection.scalar(
+                text("SELECT pg_try_advisory_lock(:lock_id)"), {"lock_id": lock_ids[0]}
             )
-            await connection.commit()
-            if not acquired:
+            if not stable_lock_acquired:
                 raise RuntimeError(f"Rclone worker ID {worker_id!r} is already active")
-            return cls(engine, connection, lock_id)
+            owner_lock_acquired = await connection.scalar(
+                text("SELECT pg_try_advisory_lock(:lock_id)"), {"lock_id": lock_ids[1]}
+            )
+            if not owner_lock_acquired:
+                raise RuntimeError(f"Rclone worker generation {owner_id!r} is already active")
+            backend_pid = await connection.scalar(text("SELECT pg_backend_pid()"))
+            await connection.commit()
+            identity = _WorkerLeaseIdentity(lock_ids, owner_id, backend_pid)
+            return cls(engine, connection, identity)
         except (SQLAlchemyError, RuntimeError):
             await connection.close()
             raise
+
+    async def ensure_active(self) -> None:
+        """Fail closed if the pinned PostgreSQL session no longer owns the lease."""
+        async with self._connection_lock:
+            if self._closed or self._lost:
+                raise WorkerLeaseLost(f"Rclone worker lease {self.owner_id!r} is no longer active")
+            try:
+                backend_pid = await self._connection.scalar(text("SELECT pg_backend_pid()"))
+                await self._connection.commit()
+            except SQLAlchemyError as exc:
+                self._lost = True
+                raise WorkerLeaseLost(
+                    f"Unable to verify Rclone worker lease {self.owner_id!r}"
+                ) from exc
+            if backend_pid != self._identity.backend_pid:
+                self._lost = True
+                raise WorkerLeaseLost(
+                    f"PostgreSQL session changed for Rclone worker lease {self.owner_id!r}"
+                )
 
     async def owner_is_live(self, worker_id: str) -> bool:
         """Check liveness without polling a job owned by another Rclone process."""
@@ -105,13 +153,18 @@ class _WorkerLease:
 
     async def close(self) -> None:
         """Release the worker lease before closing its database connection."""
-        try:
-            await self._connection.scalar(
-                text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": self._lock_id}
-            )
-            await self._connection.commit()
-        finally:
-            await self._connection.close()
+        async with self._connection_lock:
+            if self._closed:
+                return
+            try:
+                for lock_id in reversed(self._identity.lock_ids):
+                    await self._connection.scalar(
+                        text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": lock_id}
+                    )
+                await self._connection.commit()
+            finally:
+                self._closed = True
+                await self._connection.close()
 
 
 class RcloneRPCClient(Protocol):  # pylint: disable=too-few-public-methods
@@ -162,6 +215,11 @@ def _rclone_backend(config: dict) -> str:
 def _migration_stage_path(destination_path: str, destination_uid: uuid.UUID) -> str:
     """Return a stable, migration-owned sibling path for retries."""
     return f"{destination_path.rstrip('/')}.dlm-staging-{destination_uid.hex}"
+
+
+def _utc_now() -> datetime:
+    """Return the current UTC time for persisted retry scheduling."""
+    return datetime.now(timezone.utc)
 
 
 def _remote_retry_enabled(source_config: dict, destination_config: dict) -> bool:
@@ -217,7 +275,9 @@ def _publish_staged(
         parameters = {
             "srcFs": f"{destination_fs}{staging_path}",
             "dstFs": f"{destination_fs}{destination_path}",
-            "_config": {"CreateEmptySrcDirs": True, "NoCheckDest": True},
+            "createEmptySrcDirs": True,
+            "deleteEmptySrcDirs": True,
+            "_config": {"NoCheckDest": True},
         }
     else:
         method = "operations/movefile"
@@ -336,7 +396,8 @@ def _copy_request(
         return "sync/copy", {
             "srcFs": f"{src_fs}{src_root_dir}/{src_remote}",
             "dstFs": f"{dst_fs}{dest_abs_path}",
-            "_config": {"NoCheckDest": True, "CreateEmptySrcDirs": True},
+            "createEmptySrcDirs": True,
+            "_config": {"NoCheckDest": True},
         }
     return "operations/copyfile", {
         "srcFs": f"{src_fs}{src_root_dir}",
@@ -1074,6 +1135,30 @@ async def _verify_local_publication_identity(
             raise ValueError("Staging file still exists after publication")
 
 
+def _verify_staging_absent(
+    rclone: RcloneRPCClient,
+    destination_config: dict,
+    storage_root: str,
+    staging_path: str,
+    *,
+    preserve_empty_dirs: bool,
+) -> None:
+    """Require the migration-owned staging path to be absent after publication."""
+    rclone.rpc(
+        "config/create",
+        **_copy_backend_config(destination_config, preserve_empty_dirs=preserve_empty_dirs),
+    )
+    stage_info = rclone.rpc(
+        "operations/stat",
+        fs=_rclone_backend(destination_config),
+        remote=_storage_remote_path(storage_root, staging_path).lstrip("/"),
+    )
+    if "item" not in stage_info:
+        raise ValueError("Rclone returned an invalid staging stat response")
+    if stage_info["item"] is not None:
+        raise ValueError("Migration staging data remains after publication")
+
+
 async def _verify_publication(
     rclone: Rclone,
     migration: Migration,
@@ -1098,6 +1183,20 @@ async def _verify_publication(
         and publication_status.get("success") is False
     ):
         raise ValueError("Rclone reported that staged payload publication failed")
+    has_local_file_proof = (
+        receipt.get("version") == 1 and isinstance(receipt.get("stage_identity"), dict)
+    ) or ("version" not in receipt and isinstance(receipt.get("identity"), dict))
+    if (
+        not (
+            isinstance(publication_status, dict)
+            and publication_status.get("finished") is True
+            and publication_status.get("success") is True
+        )
+        and not has_local_file_proof
+    ):
+        raise ValueError(
+            "Published destination has no successful Rclone job or local ownership proof"
+        )
     await asyncio.to_thread(
         _verify_remote_tree,
         rclone,
@@ -1106,6 +1205,14 @@ async def _verify_publication(
         destination_path,
         source_items,
         source_item.UID,
+    )
+    await asyncio.to_thread(
+        _verify_staging_absent,
+        rclone,
+        destination_config,
+        storage_root,
+        staging_path,
+        preserve_empty_dirs=source_item.item_type == "container",
     )
     await _verify_local_publication_identity(
         destination_config, storage_root, destination_path, staging_path, receipt
@@ -1287,7 +1394,13 @@ def _has_matching_publication_receipt(migration: Migration, status: dict) -> boo
     )
 
 
-async def _recover_owned_migrations(session_factory, rclone: Rclone, worker_id: str) -> int:
+async def _recover_owned_migrations(
+    session_factory,
+    rclone: Rclone,
+    worker_id: str,
+    *,
+    lease: _WorkerLease | None = None,
+) -> int:
     """Recover completed publications and quarantine jobs whose previous worker may operate."""
     del rclone
     async with session_factory() as session:
@@ -1338,6 +1451,8 @@ async def _recover_owned_migrations(session_factory, rclone: Rclone, worker_id: 
                     "inspect its destination before manually reconciling this migration"
                 )
                 migration.job_status = status
+            if lease is not None:
+                await lease.ensure_active()
             return len(migrations)
 
 
@@ -1378,8 +1493,10 @@ async def _reconcile_orphaned_migrations(
                     ),
                 )
                 migration.job_status = status
+                migration.host_id = worker_id
                 await _emit_migration_update(session, migration)
                 reconciled += 1
+            await lease.ensure_active()
             return reconciled
 
 
@@ -1425,9 +1542,7 @@ async def _handle_remote_failure(
         retry_after = worker_state.get("retry_after")
         if retry_after is None:
             delay = min(_RETRY_MAX_SECONDS, _RETRY_BASE_SECONDS * 2**retry_count)
-            retry_time = datetime.now(timezone.utc) + timedelta(
-                seconds=delay * random.uniform(0.5, 1.0)
-            )
+            retry_time = _utc_now() + timedelta(seconds=delay * random.uniform(0.5, 1.0))
             worker_state = {**worker_state, "retry_after": retry_time.isoformat()}
             status_json["_dlm_worker"] = worker_state
             migration.job_status = status_json
@@ -1447,9 +1562,10 @@ async def _handle_remote_failure(
             logger.error("Migration %s has an invalid retry deadline", migration_id)
             await _emit_migration_update(session, migration)
             return True
-        if datetime.now(timezone.utc) < retry_time:
+        if _utc_now() < retry_time:
             status_json["_dlm_worker"] = worker_state
             migration.job_status = status_json
+            migration.host_id = worker_id
             return True
         worker_state = {key: value for key, value in worker_state.items() if key != "retry_after"}
         submission = await _prepare_remote_retry(
@@ -1708,8 +1824,12 @@ async def _dispatch_migration(
     migration_id: int,
     rclone: Rclone,
     worker_id: str,
+    *,
+    lease: _WorkerLease | None = None,
 ) -> bool:
     """Submit queued migrations and poll Rclone jobs owned by this worker."""
+    if lease is not None:
+        await lease.ensure_active()
     async with session_factory() as session:
         async with session.begin():
             # Locking with skip_locked lets another worker claim a different migration
@@ -1754,6 +1874,8 @@ async def _dispatch_migration(
                     ),
                 }
                 await _emit_migration_update(session, migration)
+                if lease is not None:
+                    await lease.ensure_active()
                 return True
 
             if migration.job_id is not None:
@@ -1761,15 +1883,21 @@ async def _dispatch_migration(
                     session, migration, rclone, worker_id, migration_id
                 )
                 if isinstance(active_result, bool):
+                    if lease is not None:
+                        await lease.ensure_active()
                     return active_result
                 submission = active_result
             else:
                 submission = await _dispatch_queued_migration(
                     session, migration, rclone, worker_id
                 )
+            if lease is not None:
+                await lease.ensure_active()
 
     if submission is not None:
-        await _submit_claimed_job(session_factory, migration_id, rclone, worker_id, submission)
+        await _submit_claimed_job(
+            session_factory, migration_id, rclone, worker_id, submission, lease=lease
+        )
     return True
 
 
@@ -1977,14 +2105,18 @@ async def _dispatch_queued_migration(
     )
 
 
-async def _submit_claimed_job(
+async def _submit_claimed_job(  # pylint: disable=too-many-branches,too-many-statements
     session_factory,
     migration_id: int,
     rclone: Rclone,
     worker_id: str,
     submission: _JobSubmission,
+    *,
+    lease: _WorkerLease | None = None,
 ) -> None:
     """Submit a committed copy or publication claim and persist its result."""
+    if lease is not None:
+        await lease.ensure_active()
     operation = "publication" if submission.kind == "publication" else "migration"
     submitter = _publish_staged if submission.kind == "publication" else _execute_rclone_copy
     try:
@@ -1993,6 +2125,10 @@ async def _submit_claimed_job(
             rclone,
             *submission.arguments,
         )
+        if lease is not None:
+            await lease.ensure_active()
+    except WorkerLeaseLost:
+        raise
     except (RcloneException, OSError, RuntimeError, TypeError, ValueError) as exc:
         logger.exception("Failed to submit %s %s to Rclone", operation, migration_id)
         job_id = None
@@ -2001,6 +2137,8 @@ async def _submit_claimed_job(
     else:
         submission_error = None
 
+    if lease is not None:
+        await lease.ensure_active()
     async with session_factory() as session:
         async with session.begin():
             claim = select(Migration).where(
@@ -2045,10 +2183,17 @@ async def _submit_claimed_job(
                     migration.job_id = job_id
                     migration.command = command
                     migration.job_status = {"finished": False, "_dlm_worker": worker_state}
+            if lease is not None:
+                await lease.ensure_active()
 
 
 async def _run_worker_iteration(
-    session_factory, rclone: Rclone, worker_id: str, after_id: int
+    session_factory,
+    rclone: Rclone,
+    worker_id: str,
+    after_id: int,
+    *,
+    lease: _WorkerLease | None = None,
 ) -> int:
     """Submit or poll a batch, rotating through migrations to avoid starvation."""
     migration_ids = await _migration_ids(session_factory, worker_id, after_id)
@@ -2057,7 +2202,14 @@ async def _run_worker_iteration(
 
     async def dispatch(migration_id: int) -> None:
         try:
-            await _dispatch_migration(session_factory, migration_id, rclone, worker_id)
+            if lease is None:
+                await _dispatch_migration(session_factory, migration_id, rclone, worker_id)
+            else:
+                await _dispatch_migration(
+                    session_factory, migration_id, rclone, worker_id, lease=lease
+                )
+        except WorkerLeaseLost:
+            raise
         except (
             SQLAlchemyError,
             OSError,
@@ -2081,7 +2233,7 @@ async def run_worker() -> None:
             "10",
         )
     )
-    worker_id = os.getenv("DLM_RCLONE_WORKER_ID", socket.gethostname())
+    worker_name = os.getenv("DLM_RCLONE_WORKER_ID", socket.gethostname())
     rclone = Rclone()
     engine = create_async_engine(
         _migration_database_url(),
@@ -2095,17 +2247,20 @@ async def run_worker() -> None:
         autoflush=False,
         future=True,
     )
-    logger.info("Starting Rclone migration worker %s", worker_id)
+    logger.info("Starting Rclone migration worker %s", worker_name)
     lease = None
     recovery_complete = False
     last_migration_id = 0
     try:
-        lease = await _WorkerLease.acquire(engine, worker_id)
+        lease = await _WorkerLease.acquire(engine, worker_name)
+        worker_id = lease.owner_id
+        logger.info("Rclone worker acquired generation lease %s", worker_id)
         while True:
             try:
+                await lease.ensure_active()
                 if not recovery_complete:
                     recovered_count = await _recover_owned_migrations(
-                        session_factory, rclone, worker_id
+                        session_factory, rclone, worker_id, lease=lease
                     )
                     logger.info(
                         "Recovered %s unfinished migrations owned by worker %s",
@@ -2122,8 +2277,11 @@ async def run_worker() -> None:
                         orphaned_count,
                     )
                 last_migration_id = await _run_worker_iteration(
-                    session_factory, rclone, worker_id, last_migration_id
+                    session_factory, rclone, worker_id, last_migration_id, lease=lease
                 )
+            except WorkerLeaseLost:
+                logger.exception("Rclone worker lost its database lease; stopping")
+                break
             except (
                 SQLAlchemyError,
                 OSError,

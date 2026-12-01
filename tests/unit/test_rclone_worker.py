@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from ska_dlm import embedded_rclone
 from ska_dlm.common_types import ItemState, PhaseType
-from ska_dlm.dlm_db import DataItem
+from ska_dlm.dlm_db import DataItem, Migration
 from ska_dlm.dlm_migration import dlm_migration_requests, rclone_worker
 from ska_dlm.dlm_migration.rclone_worker import (
     _copy_request,
@@ -275,10 +275,9 @@ def test_publication_moves_staged_data_when_destination_absent(backend, item_typ
         if call.args[0] == ("sync/move" if item_type == "container" else "operations/movefile")
     )
     if item_type == "container":
-        assert move_call.kwargs["_config"] == {
-            "CreateEmptySrcDirs": True,
-            "NoCheckDest": True,
-        }
+        assert move_call.kwargs["_config"] == {"NoCheckDest": True}
+        assert move_call.kwargs["createEmptySrcDirs"] is True
+        assert move_call.kwargs["deleteEmptySrcDirs"] is True
     assert move_call.kwargs["_async"] is True
     assert move_call.kwargs["_group"] == "publication-execution"
 
@@ -343,8 +342,9 @@ def test_real_rclone_stages_and_publishes_file(tmp_path):
         "parameters": {"remote": str(destination_root)},
     }
     rclone = embedded_rclone.Rclone(library_path)
-    original_config_path = rclone.rpc("config/paths")["config"]
+    original_config_path = None
     try:
+        original_config_path = rclone.rpc("config/paths")["config"]
         rclone.rpc("config/setpath", path=str(tmp_path / "rclone.conf"))
         rclone.rpc("config/create", **source_config)
         rclone.rpc("config/create", **destination_config)
@@ -394,13 +394,16 @@ def test_real_rclone_stages_and_publishes_file(tmp_path):
         assert (destination_root / "data.bin").read_bytes() == source_file.read_bytes()
         assert not (destination_root / ".data.bin.staging").exists()
     finally:
-        rclone.rpc("config/setpath", path=original_config_path)
-        rclone.close()
+        try:
+            if original_config_path is not None:
+                rclone.rpc("config/setpath", path=original_config_path)
+        finally:
+            rclone.close()
 
 
 def test_real_rclone_container_retry_replaces_same_metadata_file(
     tmp_path,
-):  # pylint: disable=too-many-locals
+):  # pylint: disable=too-many-locals,too-many-statements
     """The RC job option forces a staged retry to replace an apparently unchanged file."""
     library_path = os.getenv("DLM_RCLONE_LIBRARY_PATH", "/usr/local/lib/librclone.so")
     if not os.path.isfile(library_path):
@@ -413,6 +416,7 @@ def test_real_rclone_container_retry_replaces_same_metadata_file(
     staged = destination_root / "stage" / "data"
     source.write_text("new content", encoding="utf-8")
     (source_root / "container" / "nested").mkdir()
+    (source_root / "container" / "empty").mkdir()
     (source_root / "container" / "nested" / "deep").write_text("deep", encoding="utf-8")
     staged.write_text("old content", encoding="utf-8")
     os.utime(staged, ns=(source.stat().st_atime_ns, source.stat().st_mtime_ns))
@@ -428,8 +432,9 @@ def test_real_rclone_container_retry_replaces_same_metadata_file(
         "parameters": {"remote": str(destination_root)},
     }
     rclone = embedded_rclone.Rclone(library_path)
-    original_config_path = rclone.rpc("config/paths")["config"]
+    original_config_path = None
     try:
+        original_config_path = rclone.rpc("config/paths")["config"]
         rclone.rpc("config/setpath", path=str(tmp_path / "rclone.conf"))
         rclone.rpc("config/create", **source_config)
         rclone.rpc("config/create", **destination_config)
@@ -464,10 +469,12 @@ def test_real_rclone_container_retry_replaces_same_metadata_file(
             time.sleep(0.05)
         assert staged.read_text(encoding="utf-8") == "new content"
         root_uid, child_uid, nested_uid = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+        empty_uid = uuid.uuid4()
         items = {
             root_uid: DataItem(UID=root_uid, uri="/container", item_type="container"),
             child_uid: DataItem(UID=child_uid, uri="/container/data", item_type="file"),
             nested_uid: DataItem(UID=nested_uid, uri="/container/nested/deep", item_type="file"),
+            empty_uid: DataItem(UID=empty_uid, uri="/container/empty", item_type="container"),
         }
         rclone_worker._verify_staging_tree(
             rclone, destination_config, "/", "/stage", items, root_uid
@@ -477,9 +484,34 @@ def test_real_rclone_container_retry_replaces_same_metadata_file(
             rclone_worker._verify_staging_tree(
                 rclone, destination_config, "/", "/stage", items, root_uid
             )
+        (destination_root / "stage" / "extra").unlink()
+        publication_execution_id = str(uuid.uuid4())
+        publication_job_id, _ = _publish_staged(
+            rclone,
+            destination_config,
+            "/",
+            "/published",
+            "/stage",
+            "container",
+            publication_execution_id,
+        )
+        deadline = time.monotonic() + 30
+        while True:
+            status, _ = _poll_rclone_job(rclone, publication_job_id, publication_execution_id)
+            if status["finished"]:
+                assert status["success"] is True
+                break
+            if time.monotonic() >= deadline:
+                pytest.fail("Rclone container publication did not finish")
+            time.sleep(0.05)
+        assert (destination_root / "published" / "empty").is_dir()
+        assert not (destination_root / "stage").exists()
     finally:
-        rclone.rpc("config/setpath", path=original_config_path)
-        rclone.close()
+        try:
+            if original_config_path is not None:
+                rclone.rpc("config/setpath", path=original_config_path)
+        finally:
+            rclone.close()
 
 
 def test_real_rclone_accepts_s3_backend_copy_option(tmp_path):
@@ -493,15 +525,19 @@ def test_real_rclone_accepts_s3_backend_copy_option(tmp_path):
         "parameters": {"provider": "Other"},
     }
     rclone = embedded_rclone.Rclone(library_path)
-    original_config_path = rclone.rpc("config/paths")["config"]
+    original_config_path = None
     try:
+        original_config_path = rclone.rpc("config/paths")["config"]
         rclone.rpc("config/setpath", path=str(tmp_path / "rclone.conf"))
         rclone.rpc("config/create", **rclone_worker._copy_backend_config(config))
         registered = rclone.rpc("config/get", name=config["name"])
         assert registered["no_check_bucket"] == "true"
     finally:
-        rclone.rpc("config/setpath", path=original_config_path)
-        rclone.close()
+        try:
+            if original_config_path is not None:
+                rclone.rpc("config/setpath", path=original_config_path)
+        finally:
+            rclone.close()
 
 
 def test_item_copy_values_rewrites_tree_links():
@@ -580,7 +616,8 @@ def test_copy_request_builds_container_rpc():
     assert parameters == {
         "srcFs": "source:////source/container",
         "dstFs": "destination://destination/container",
-        "_config": {"NoCheckDest": True, "CreateEmptySrcDirs": True},
+        "_config": {"NoCheckDest": True},
+        "createEmptySrcDirs": True,
     }
 
 
@@ -837,10 +874,14 @@ async def test_copy_does_not_change_source_item_state():
         session,
         uid=str(source_item.UID),
         destination_id=str(destination_storage_id),
-        path="/destination/file",
+        path="/destination//folder/../file",
     )
 
     assert source_item.item_state == ItemState.READY
+    migration = next(value for value in session.added if isinstance(value, Migration))
+    destination_item = next(value for value in session.added if isinstance(value, DataItem))
+    assert migration.destination_path == "/destination/file"
+    assert destination_item.uri == "/destination/file"
 
 
 @pytest.mark.asyncio
@@ -1557,8 +1598,11 @@ async def test_removed_worker_jobs_are_quarantined_without_polling(owner_live, m
             """Return the migration selected for owner-liveness checks."""
             return SimpleNamespace(all=lambda: [migration])
 
-    class Lease:  # pylint: disable=too-few-public-methods
+    class Lease:
         """Report whether the previous worker still owns its lease."""
+
+        async def ensure_active(self):
+            """Keep the replacement worker lease active."""
 
         async def owner_is_live(self, _worker_id):
             """Return the selected owner-liveness state."""
@@ -1576,6 +1620,92 @@ async def test_removed_worker_jobs_are_quarantined_without_polling(owner_live, m
     assert bool(migration.job_status.get("reconciliation_required")) is (not owner_live)
     assert len(events) == (0 if owner_live else 1)
     assert migration.complete is False
+    assert migration.host_id == ("worker-removed" if owner_live else "worker-2")
+
+
+@pytest.mark.asyncio
+async def test_dispatch_stops_before_database_access_after_lease_loss():
+    """A worker with a lost lease cannot select or claim migrations."""
+
+    class LostLease:  # pylint: disable=too-few-public-methods
+        """Report a lost lease before dispatch begins."""
+
+        async def ensure_active(self):
+            """Raise when the lease has expired."""
+            raise rclone_worker.WorkerLeaseLost("lease expired")
+
+    def unexpected_session():
+        pytest.fail("dispatch accessed the database after lease loss")
+
+    with pytest.raises(rclone_worker.WorkerLeaseLost, match="lease expired"):
+        await rclone_worker._dispatch_migration(
+            unexpected_session, 1, object(), "worker-generation", lease=LostLease()
+        )
+
+
+@pytest.mark.asyncio
+async def test_claimed_job_is_not_submitted_after_lease_loss(monkeypatch):
+    """A claim from an expired generation cannot start a new Rclone job."""
+
+    class LostLease:  # pylint: disable=too-few-public-methods
+        """Report an expired generation lease."""
+
+        async def ensure_active(self):
+            """Raise when submission is no longer authorized."""
+            raise rclone_worker.WorkerLeaseLost("lease expired")
+
+    def unexpected_submit(*_args):
+        pytest.fail("Rclone job was submitted after lease loss")
+
+    monkeypatch.setattr(rclone_worker, "_execute_rclone_copy", unexpected_submit)
+    submission = rclone_worker._JobSubmission("copy", uuid.uuid4(), ())
+    with pytest.raises(rclone_worker.WorkerLeaseLost, match="lease expired"):
+        await rclone_worker._submit_claimed_job(
+            None, 1, object(), "worker-generation", submission, lease=LostLease()
+        )
+
+
+@pytest.mark.asyncio
+async def test_worker_lease_rejects_reconnected_postgres_session():
+    """A new database session cannot silently inherit a previous session lease."""
+
+    class Connection:
+        """Simulate an async PostgreSQL connection and advisory locks."""
+
+        backend_pid = 10
+
+        async def scalar(self, statement, _parameters=None):
+            """Return simulated lock acquisition and backend process values."""
+            if "pg_try_advisory_lock" in str(statement):
+                return True
+            if "pg_backend_pid" in str(statement):
+                return self.backend_pid
+            return True
+
+        async def commit(self):
+            """Commit a read-only lease check."""
+
+        async def close(self):
+            """Close the fake database connection."""
+
+    class Engine:  # pylint: disable=too-few-public-methods
+        """Return one pinned fake connection."""
+
+        connection = Connection()
+
+        async def connect(self):
+            """Return the pinned fake connection."""
+            return self.connection
+
+    engine = Engine()
+    lease = await rclone_worker._WorkerLease.acquire(engine, "worker")
+    await lease.ensure_active()
+    engine.connection.backend_pid = 11
+
+    with pytest.raises(rclone_worker.WorkerLeaseLost, match="session changed"):
+        await lease.ensure_active()
+
+    await lease.close()
 
 
 @pytest.mark.asyncio

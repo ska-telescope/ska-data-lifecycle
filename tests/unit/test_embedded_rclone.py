@@ -1,6 +1,8 @@
 """Tests for the embedded Rclone binding and configuration."""
 
 import ctypes
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 
@@ -91,3 +93,70 @@ def test_embedded_rclone_binding_frees_rpc_response(monkeypatch, status_code, ex
     assert [call for call in calls if call[0] == "free"] == [("free", library.output_addresses[0])]
     rclone.close()
     assert calls[-1] == ("finalize",)
+
+
+def test_embedded_rclone_allows_concurrent_calls_and_waits_before_finalize(monkeypatch):
+    """Independent RC calls overlap while close waits for all active native calls."""
+    first_entered = Event()
+    second_entered = Event()
+    release_calls = Event()
+    calls = []
+
+    class FakeFunction:  # pylint: disable=too-few-public-methods
+        """Callable with the attributes ctypes uses for function signatures."""
+
+        def __init__(self, callback):
+            self.callback = callback
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *args):
+            return self.callback(*args)
+
+    class FakeLibrary:  # pylint: disable=too-few-public-methods,invalid-name,protected-access
+        """Provide concurrent fake RPC responses."""
+
+        def __init__(self):
+            self.output_buffers = []
+            self.RcloneRPC = FakeFunction(self.rpc)
+            self.RcloneFreeString = FakeFunction(lambda _value: None)
+            self.RcloneInitialize = FakeFunction(lambda: None)
+            self.RcloneFinalize = FakeFunction(lambda: calls.append("finalize"))
+
+        def rpc(self, _method, _parameters):
+            """Hold native calls open until both have entered."""
+            if not first_entered.is_set():
+                first_entered.set()
+            else:
+                second_entered.set()
+            assert release_calls.wait(5)
+            output_buffer = ctypes.create_string_buffer(b'{"ok":true}')
+            self.output_buffers.append(output_buffer)
+            response = embedded_rclone._RcloneRPCResult()
+            setattr(
+                response,
+                "Output",
+                ctypes.cast(output_buffer, embedded_rclone._RcloneRPCString),
+            )
+            setattr(response, "Status", 200)
+            return response
+
+    library = FakeLibrary()
+    monkeypatch.setattr(embedded_rclone, "CDLL", lambda _path: library)
+    rclone = embedded_rclone.Rclone("unused")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(rclone.rpc, "rc/first")
+        second = executor.submit(rclone.rpc, "rc/second")
+        try:
+            assert first_entered.wait(5)
+            assert second_entered.wait(5)
+            closer = executor.submit(rclone.close)
+            assert not closer.done()
+        finally:
+            release_calls.set()
+        assert first.result(timeout=5) == {"ok": True}
+        assert second.result(timeout=5) == {"ok": True}
+        closer.result(timeout=5)
+
+    assert calls == ["finalize"]

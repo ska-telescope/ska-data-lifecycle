@@ -3,7 +3,7 @@
 import json
 import os
 from ctypes import CDLL, Structure, c_char_p, c_int
-from threading import RLock
+from threading import Condition, RLock
 from typing import Any
 
 
@@ -58,15 +58,19 @@ class Rclone:
         self._library.RcloneInitialize.argtypes = ()
         self._library.RcloneFinalize.restype = None
         self._library.RcloneFinalize.argtypes = ()
-        self._rpc_lock = RLock()
+        self._rpc_condition = Condition(RLock())
+        self._active_calls = 0
+        self._closing = False
         self._library.RcloneInitialize()
 
     def rpc(self, method: str, **parameters: Any) -> dict[str, Any]:
         """Call an Rclone RC method and return its JSON object response."""
-        with self._rpc_lock:
-            library = self._library
-            if library is None:
+        with self._rpc_condition:
+            if self._library is None or self._closing:
                 raise RuntimeError("librclone has already been finalized")
+            library = self._library
+            self._active_calls += 1
+        try:
             response = library.RcloneRPC(
                 method.encode("utf-8"), json.dumps(parameters).encode("utf-8")
             )
@@ -74,6 +78,11 @@ class Rclone:
                 output = json.loads(response.Output.value.decode("utf-8"))
             finally:
                 library.RcloneFreeString(response.Output)
+        finally:
+            with self._rpc_condition:
+                self._active_calls -= 1
+                if self._active_calls == 0:
+                    self._rpc_condition.notify_all()
         if not isinstance(output, dict):
             raise TypeError(f"Rclone RPC {method!r} returned a non-object response")
         if response.Status != 200:
@@ -82,7 +91,14 @@ class Rclone:
 
     def close(self) -> None:
         """Finalize librclone once."""
-        with self._rpc_lock:
+        with self._rpc_condition:
             if self._library is not None:
-                self._library.RcloneFinalize()
-                self._library = None
+                self._closing = True
+                while self._active_calls:
+                    self._rpc_condition.wait()
+                try:
+                    self._library.RcloneFinalize()
+                finally:
+                    self._library = None
+                    self._closing = False
+                    self._rpc_condition.notify_all()

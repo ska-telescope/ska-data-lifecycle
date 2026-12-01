@@ -315,10 +315,10 @@ def test_rclone_initializes_once_for_concurrent_first_requests(monkeypatch):
 
 
 def test_rclone_serializes_concurrent_configuration_and_rpc(monkeypatch):
-    """Concurrent requests share one binding and do not interleave RPC pairs."""
+    """Same-backend requests keep configuration bound through their RPC."""
     config = _configure_backend(monkeypatch)
-    first_config_entered = Event()
-    release_first = Event()
+    first_operation_entered = Event()
+    release_first_operation = Event()
     second_config_entered = Event()
     calls = []
     constructions = []
@@ -327,35 +327,29 @@ def test_rclone_serializes_concurrent_configuration_and_rpc(monkeypatch):
         del params
         return [{"config": config}]
 
-    observed_lock = _ObservedLock()
-
     class BlockingRclone(_FakeRclone):
-        """Block the first configuration call while another request starts."""
+        """Block the first backend request while another same-backend call starts."""
 
         def rpc(self, method, **parameters):
             calls.append(method)
             if method == "config/create":
-                if not first_config_entered.is_set():
-                    first_config_entered.set()
-                    assert release_first.wait(5)
-                else:
+                if calls.count(method) == 2:
                     second_config_entered.set()
-            elif calls.count("operations/about") == 1:
-                assert observed_lock.release_count == 0
+            elif not first_operation_entered.is_set():
+                first_operation_entered.set()
+                assert release_first_operation.wait(5)
             return super().rpc(method, **parameters)
 
     monkeypatch.setattr(ds.DB, "select", get_config)
-    monkeypatch.setattr(ds, "_rclone_lock", observed_lock)
     monkeypatch.setattr(ds, "Rclone", lambda: constructions.append(True) or BlockingRclone())
     with ThreadPoolExecutor(max_workers=2) as executor:
         first = executor.submit(ds.rclone_about, "myvolume:/")
         try:
-            assert first_config_entered.wait(5)
+            assert first_operation_entered.wait(5)
             second = executor.submit(ds.rclone_about, "myvolume:/")
-            assert observed_lock.second_attempt.wait(5)
             assert not second_config_entered.is_set()
         finally:
-            release_first.set()
+            release_first_operation.set()
         assert first.result(timeout=5) == {}
         assert second.result(timeout=5) == {}
 
@@ -366,6 +360,51 @@ def test_rclone_serializes_concurrent_configuration_and_rpc(monkeypatch):
         "config/create",
         "operations/about",
     ]
+
+
+def test_rclone_allows_slow_and_fast_backends_to_run_independently(monkeypatch):
+    """A slow operation on one backend does not block another backend."""
+    slow_config = {
+        "name": "slow-backend",
+        "type": "alias",
+        "root_path": "/",
+        "parameters": {"remote": "/"},
+    }
+    fast_config = {
+        "name": "fast-backend",
+        "type": "alias",
+        "root_path": "/",
+        "parameters": {"remote": "/"},
+    }
+    _configure_backend(monkeypatch, slow_config)
+    slow_entered = Event()
+    release_slow = Event()
+
+    def select(_table, params):
+        backend = params["config->>name"].removeprefix("eq.")
+        config = slow_config if backend == "slow-backend" else fast_config
+        return [{"config": config}]
+
+    class BlockingRclone(_FakeRclone):
+        """Wait only for the slow backend's usage query."""
+
+        def rpc(self, method, **parameters):
+            if method == "operations/about" and parameters["fs"].startswith("slow-backend:"):
+                slow_entered.set()
+                assert release_slow.wait(5)
+            return {"total": 1}
+
+    monkeypatch.setattr(ds.DB, "select", select)
+    monkeypatch.setattr(ds, "Rclone", BlockingRclone)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        slow = executor.submit(ds.rclone_about, "slow-backend:/")
+        try:
+            assert slow_entered.wait(5)
+            fast = executor.submit(ds.rclone_about, "fast-backend:/")
+            assert fast.result(timeout=2) == {"total": 1}
+        finally:
+            release_slow.set()
+        assert slow.result(timeout=5) == {"total": 1}
 
 
 @pytest.mark.parametrize(

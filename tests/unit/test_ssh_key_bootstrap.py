@@ -155,6 +155,36 @@ def test_bootstrap_fails_on_an_incomplete_pair_without_overwriting(tmp_path):
     assert not (fake_bin / "calls").exists()
 
 
+@pytest.mark.parametrize(
+    ("command", "error"),
+    [
+        ("mktemp", "Unable to create temporary SSH key validation directory"),
+        ("cp", "Unable to stage SSH private key for validation"),
+        ("chmod", "Unable to secure SSH private key validation copy"),
+    ],
+)
+def test_bootstrap_rejects_validation_command_failures(tmp_path, command, error):
+    """A failed temporary-file operation cannot make key validation succeed."""
+    fake_bin = tmp_path / "bin"
+    _fake_ssh_keygen(fake_bin)
+    failing_command = fake_bin / command
+    failing_command.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    failing_command.chmod(0o755)
+    key_dir = tmp_path / "keys"
+    key_dir.mkdir()
+    private = key_dir / "id_rsa"
+    private.write_text("private", encoding="utf-8")
+    private.chmod(0o600)
+    (key_dir / "id_rsa.pub").write_text("ssh-rsa fakekey public", encoding="utf-8")
+
+    result = _run_bootstrap(key_dir, fake_bin)
+
+    assert result.returncode != 0
+    assert error in result.stderr
+    assert private.read_text(encoding="utf-8") == "private"
+    assert (key_dir / "id_rsa.pub").read_text(encoding="utf-8") == "ssh-rsa fakekey public"
+
+
 def test_bootstrap_retries_after_generation_leaves_only_staged_private_key(tmp_path):
     """A failed ssh-keygen attempt leaves no final partial key and can be retried."""
     fake_bin = tmp_path / "bin"
@@ -200,11 +230,14 @@ def test_helm_bootstrap_secret_handling(tmp_path, existing):  # pylint: disable=
     documents = list(yaml.safe_load_all(rendered.stdout))
     job = next(document for document in documents if document["kind"] == "Job")
     pod = job["spec"]["template"]["spec"]
+    service_account, role, role_binding = documents[:3]
     check, generate = pod["initContainers"]
     create = pod["containers"][0]
     assert check["image"] == create["image"] == "alpine/k8s:1.30.14"
     assert generate["image"] == "linuxserver/openssh-server:version-9.9_p2-r0"
     assert pod["volumes"] == [{"name": "keys", "emptyDir": {"medium": "Memory"}}]
+    for resource in (service_account, role, role_binding):
+        assert "hook-failed" in resource["metadata"]["annotations"]["helm.sh/hook-delete-policy"]
 
     fake_bin = tmp_path / "bin"
     _fake_ssh_keygen(fake_bin)

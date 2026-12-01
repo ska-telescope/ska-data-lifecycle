@@ -143,12 +143,15 @@ async def test_s3_failure_stops_after_five_copy_attempts(monkeypatch):
 )
 async def test_connection_refused_is_retryable_even_when_stats_say_false(monkeypatch, error):
     """Rclone reports retryError=false for observed S3 and SFTP connection refusals."""
+    now = datetime(2025, 1, 1, tzinfo=timezone.utc)
     migration = SimpleNamespace(
         job_id=27,
         execution_id=uuid.uuid4(),
         job_status={"finished": False, "_dlm_worker": {"retry_enabled": True, "retry_count": 0}},
         job_stats=None,
     )
+    monkeypatch.setattr(rclone_worker, "_utc_now", lambda: now)
+    monkeypatch.setattr(rclone_worker.random, "uniform", lambda *_args: 0.5)
     monkeypatch.setattr(
         rclone_worker,
         "_poll_rclone_job",
@@ -158,14 +161,15 @@ async def test_connection_refused_is_retryable_even_when_stats_say_false(monkeyp
         ),
     )
     assert await rclone_worker._dispatch_active_job(None, migration, None, "worker", 1) is True
-    assert datetime.fromisoformat(
-        migration.job_status["_dlm_worker"]["retry_after"]
-    ) > datetime.now(timezone.utc)
+    assert datetime.fromisoformat(migration.job_status["_dlm_worker"]["retry_after"]) == (
+        now + timedelta(seconds=5)
+    )
 
 
 @pytest.mark.asyncio
 async def test_remote_retry_waits_for_persisted_backoff(monkeypatch):
     """Retryable SFTP failures must wait for a persisted backoff before resubmission."""
+    now = [datetime(2025, 1, 1, tzinfo=timezone.utc)]
     migration = SimpleNamespace(
         job_id=27,
         execution_id=uuid.uuid4(),
@@ -174,6 +178,8 @@ async def test_remote_retry_waits_for_persisted_backoff(monkeypatch):
     )
     retries = []
     execution_id = uuid.uuid4()
+    monkeypatch.setattr(rclone_worker, "_utc_now", lambda: now[0])
+    monkeypatch.setattr(rclone_worker.random, "uniform", lambda *_args: 0.5)
 
     async def retry(*_args):
         retries.append(True)
@@ -191,12 +197,10 @@ async def test_remote_retry_waits_for_persisted_backoff(monkeypatch):
 
     assert await rclone_worker._dispatch_active_job(None, migration, None, "worker-1", 1) is True
     deadline = datetime.fromisoformat(migration.job_status["_dlm_worker"]["retry_after"])
-    assert deadline > datetime.now(timezone.utc)
+    assert deadline == now[0] + timedelta(seconds=5)
     assert not retries
 
-    migration.job_status["_dlm_worker"]["retry_after"] = (
-        datetime.now(timezone.utc) - timedelta(seconds=1)
-    ).isoformat()
+    now[0] = deadline + timedelta(seconds=1)
     assert await rclone_worker._dispatch_active_job(None, migration, None, "worker-1", 1) == (
         execution_id,
         (),

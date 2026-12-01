@@ -319,13 +319,15 @@ async def test_worker_advisory_lease_tracks_postgres_owner_liveness(engine):
     worker_id = f"lease-test-{uuid.uuid4()}"
     lease = await rclone_worker._WorkerLease.acquire(engine, worker_id)
     try:
-        assert await lease.owner_is_live(worker_id)
+        assert lease.owner_id.startswith(f"{worker_id}:")
+        await lease.ensure_active()
+        assert await lease.owner_is_live(lease.owner_id)
         with pytest.raises(RuntimeError, match="already active"):
             await rclone_worker._WorkerLease.acquire(engine, worker_id)
     finally:
         await lease.close()
 
-    assert not await lease.owner_is_live(worker_id)
+    assert not await lease.owner_is_live(lease.owner_id)
 
 
 @pytest.mark.integration_test

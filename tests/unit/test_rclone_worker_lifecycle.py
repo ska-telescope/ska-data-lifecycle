@@ -403,6 +403,11 @@ async def test_committed_publication_receipt_verifies_payload_before_creating_tr
     monkeypatch.setattr(rclone_worker, "_load_destination_config", load_destination_config)
     monkeypatch.setattr(rclone_worker, "_validated_source_snapshot", validate_snapshot)
     monkeypatch.setattr(rclone_worker, "_verify_remote_tree", verify)
+    monkeypatch.setattr(
+        rclone_worker,
+        "_verify_staging_absent",
+        lambda *_args, **_kwargs: calls.append("verify_staging_absent"),
+    )
     monkeypatch.setattr(rclone_worker, "_create_destination_tree", create_tree)
     monkeypatch.setattr(rclone_worker, "add_outbox_event", add_event)
     monkeypatch.setattr(rclone_worker, "_migration_to_dict", lambda item: dict(item.job_status))
@@ -414,6 +419,7 @@ async def test_committed_publication_receipt_verifies_payload_before_creating_tr
     worker_state = {
         "publication_pending": True,
         "staging_path": staging_path,
+        "publication_status": {"finished": True, "success": True},
         "publication_receipt": {
             "version": 1,
             "execution_id": str(execution_id),
@@ -433,9 +439,73 @@ async def test_committed_publication_receipt_verifies_payload_before_creating_tr
 
     await rclone_worker._finish_migration(Session(), migration, None, status, None, success=True)
 
-    assert calls == ["verify_published_tree", "create_destination_tree"]
+    assert calls == [
+        "verify_published_tree",
+        "verify_staging_absent",
+        "create_destination_tree",
+    ]
     assert migration.complete is True
     assert migration.job_status["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_publication_requires_job_success_or_local_file_ownership_proof(monkeypatch):
+    """A remote destination appearing after precheck is not enough to mark it READY."""
+    source_uid = uuid.uuid4()
+    destination_uid = uuid.uuid4()
+    execution_id = uuid.uuid4()
+    staging_path = rclone_worker._migration_stage_path("/destination", destination_uid)
+    source = DataItem(UID=source_uid, uri="/source", item_type="container")
+    migration = SimpleNamespace(
+        destination_uid=destination_uid,
+        execution_id=execution_id,
+        uid=source_uid,
+        destination_path="/destination",
+    )
+    receipt = {
+        "version": 1,
+        "execution_id": str(execution_id),
+        "destination_uid": str(destination_uid),
+        "source_uid": str(source_uid),
+        "item_type": "container",
+        "destination_path": "/destination",
+        "staging_path": staging_path,
+        "stage_identity": None,
+    }
+
+    monkeypatch.setattr(rclone_worker, "_verify_remote_tree", lambda *_args: None)
+    monkeypatch.setattr(rclone_worker, "_verify_staging_absent", lambda *_args, **_kwargs: None)
+
+    async def verify_local_identity(*_args):
+        return None
+
+    monkeypatch.setattr(rclone_worker, "_verify_local_publication_identity", verify_local_identity)
+    with pytest.raises(ValueError, match="no successful Rclone job"):
+        await rclone_worker._verify_publication(
+            object(),
+            migration,
+            source,
+            {source_uid: source},
+            {"name": "remote", "type": "sftp"},
+            "/",
+            "/destination",
+            staging_path,
+            {},
+            receipt,
+        )
+
+    await rclone_worker._verify_publication(
+        object(),
+        migration,
+        source,
+        {source_uid: source},
+        {"name": "remote", "type": "sftp"},
+        "/",
+        "/destination",
+        staging_path,
+        {"publication_status": {"finished": True, "success": True}},
+        receipt,
+    )
 
 
 @pytest.mark.asyncio

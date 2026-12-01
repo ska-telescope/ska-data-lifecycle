@@ -505,6 +505,7 @@ async def _copy_data_item(  # noqa: C901  # pylint: disable=too-many-statements
         destination_path = path or source_item.uri
         try:
             _storage_remote_path(destination_storage_row.root_directory or "/", destination_path)
+            destination_path = posixpath.normpath(destination_path)
         except ValueError as exc:
             raise UnmetPreconditionForOperation(str(exc)) from exc
 

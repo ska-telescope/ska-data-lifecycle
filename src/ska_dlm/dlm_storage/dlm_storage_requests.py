@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+from _thread import LockType
 from contextlib import asynccontextmanager
 from threading import Lock
 
@@ -39,6 +40,9 @@ from ..exceptions import (
 
 logger = logging.getLogger(__name__)
 _rclone_lock = Lock()
+_rclone_config_lock = Lock()
+_rclone_backend_locks_guard = Lock()
+_rclone_backend_locks: dict[str, LockType] = {}
 _rclone: Rclone | None = None
 
 
@@ -603,8 +607,15 @@ def _rclone_rpc(
     with _rclone_lock:
         if _rclone is None:
             _rclone = Rclone()
-        _rclone.rpc("config/create", **config)
-        return _rclone.rpc(method, **parameters)
+        rclone = _rclone
+
+    backend_name = config.get("name") or volume.partition(":")[0]
+    with _rclone_backend_locks_guard:
+        backend_lock = _rclone_backend_locks.setdefault(backend_name, Lock())
+    with backend_lock:
+        with _rclone_config_lock:
+            rclone.rpc("config/create", **config)
+        return rclone.rpc(method, **parameters)
 
 
 @rest.get("/storage/rclone_access", response_model=tuple[bool, dict | None])
@@ -667,12 +678,8 @@ def rclone_about(volume: str) -> dict:
     Returns
     -------
     dict
-        The rclone usage and capacity response.
-
-    Raises
-    ------
-    RuntimeError
-        If the rclone server returns a non-success HTTP status code.
+        The Rclone usage and capacity response, or ``{"total": -1}`` when Rclone reports an
+        error or the backend configuration cannot be resolved.
     """
     return _rclone_about(volume)
 
