@@ -23,6 +23,34 @@ spec:
       securityContext:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      initContainers:
+      - name: wait-for-postgres
+        image: "{{ .Values.postgres_client.image }}:{{ .Values.postgres_client.version }}"
+        imagePullPolicy: {{ .Values.postgres_client.imagePullPolicy }}
+        command:
+          - sh
+          - -c
+          - |
+            until pg_isready -h "$PGHOST" -p "${PGPORT:-5432}" -U "$PGUSER" -d "$PGDATABASE"; do
+              echo "waiting for database"
+              sleep 2
+            done
+
+            echo "Database is reachable."
+        env:
+          {{- range $envvar_name := tuple "PGUSER" "PGPASSWORD" "PGHOST" "PGDATABASE" }}
+          - name: {{ $envvar_name }}
+            valueFrom:
+              secretKeyRef:
+                name: {{ include "ska-dlm.postgrest.db-auth-secret-name" $ }}
+                key: {{ $envvar_name }}
+          {{- end }}
+          - name: PGPORT
+            valueFrom:
+              secretKeyRef:
+                name: {{ include "ska-dlm.postgrest.db-auth-secret-name" $ }}
+                key: PGPORT
+                optional: true
       containers:
       - name: rclone-worker
         image: {{ .Values.rcloneWorker.image }}:{{ .Values.rcloneWorker.version }}
