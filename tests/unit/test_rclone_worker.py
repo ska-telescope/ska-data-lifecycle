@@ -133,9 +133,12 @@ def test_storage_remote_path_accepts_in_root_normalization(root):
     assert _storage_remote_path(root, "/directory/../file") == _storage_remote_path(root, "file")
 
 
-@pytest.mark.parametrize("case", ["valid", "extra", "missing", "wrong_type", "unsafe"])
+@pytest.mark.parametrize(
+    "case",
+    ["valid", "extra_file", "extra_directory", "missing", "wrong_type", "unsafe"],
+)
 def test_staging_tree_matches_snapshot(case):
-    """Container publication requires exactly the registered staged files."""
+    """Container publication requires registered paths but permits unregistered contents."""
     root_uid, child_uid = uuid.uuid4(), uuid.uuid4()
     items = {
         root_uid: DataItem(UID=root_uid, uri="/source", item_type="container"),
@@ -143,7 +146,14 @@ def test_staging_tree_matches_snapshot(case):
     }
     entries = {
         "valid": [{"Name": "file", "IsDir": False}],
-        "extra": [{"Name": "file", "IsDir": False}, {"Name": "other", "IsDir": False}],
+        "extra_file": [
+            {"Name": "file", "IsDir": False},
+            {"Name": "unregistered", "IsDir": False},
+        ],
+        "extra_directory": [
+            {"Name": "file", "IsDir": False},
+            {"Name": "unregistered", "IsDir": True},
+        ],
         "missing": [],
         "wrong_type": [{"Name": "file", "IsDir": True}],
         "unsafe": [{"Name": "../other", "IsDir": False}],
@@ -152,7 +162,7 @@ def test_staging_tree_matches_snapshot(case):
     rclone.rpc.side_effect = lambda method, **_kwargs: (
         {"item": {"IsDir": True}} if method == "operations/stat" else {"list": entries[case]}
     )
-    if case == "valid":
+    if case in {"valid", "extra_file", "extra_directory"}:
         rclone_worker._verify_staging_tree(
             rclone, {"name": "destination"}, "/", "/stage", items, root_uid
         )
@@ -162,6 +172,52 @@ def test_staging_tree_matches_snapshot(case):
                 rclone, {"name": "destination"}, "/", "/stage", items, root_uid
             )
     assert all(call.args[0] != "operations/hashsum" for call in rclone.rpc.call_args_list)
+    if case == "extra_directory":
+        assert all(
+            call.kwargs.get("remote") != "unregistered"
+            for call in rclone.rpc.call_args_list
+            if call.args[0] == "operations/list"
+        )
+
+
+def test_staging_tree_ignores_unregistered_measurement_set_contents():
+    """Registered measurement-set containers need not catalog their internal tables."""
+    root_uid, ms_uid, file_uid = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    items = {
+        root_uid: DataItem(UID=root_uid, uri="/source", item_type="container"),
+        ms_uid: DataItem(UID=ms_uid, uri="/source/scan.ms", item_type="container"),
+        file_uid: DataItem(UID=file_uid, uri="/source/registered.txt", item_type="file"),
+    }
+
+    def rpc(method, **kwargs):
+        if method == "config/create":
+            return {}
+        if method == "operations/stat":
+            return {"item": {"IsDir": True}}
+        if kwargs["remote"] == "":
+            return {
+                "list": [
+                    {"Name": "scan.ms", "IsDir": True},
+                    {"Name": "registered.txt", "IsDir": False},
+                    {"Name": "unregistered.txt", "IsDir": False},
+                ]
+            }
+        if kwargs["remote"] == "scan.ms":
+            return {
+                "list": [
+                    {"Name": "ANTENNA", "IsDir": True},
+                    {"Name": "table.dat", "IsDir": False},
+                ]
+            }
+        raise AssertionError(
+            f"Verifier descended into unregistered directory {kwargs['remote']!r}"
+        )
+
+    rclone = mock.Mock()
+    rclone.rpc.side_effect = rpc
+    rclone_worker._verify_staging_tree(
+        rclone, {"name": "destination"}, "/", "/stage", items, root_uid
+    )
 
 
 @pytest.mark.asyncio
@@ -401,10 +457,10 @@ def test_real_rclone_stages_and_publishes_file(tmp_path):
             rclone.close()
 
 
-def test_real_rclone_container_retry_replaces_same_metadata_file(
+def test_real_rclone_container_retry_preserves_unregistered_files(
     tmp_path,
 ):  # pylint: disable=too-many-locals,too-many-statements
-    """The RC job option forces a staged retry to replace an apparently unchanged file."""
+    """Container retries copy unregistered source files through publication."""
     library_path = os.getenv("DLM_RCLONE_LIBRARY_PATH", "/usr/local/lib/librclone.so")
     if not os.path.isfile(library_path):
         pytest.skip("librclone is not installed")
@@ -414,7 +470,9 @@ def test_real_rclone_container_retry_replaces_same_metadata_file(
     (destination_root / "stage").mkdir(parents=True)
     source = source_root / "container" / "data"
     staged = destination_root / "stage" / "data"
+    unregistered = source_root / "container" / "unregistered.txt"
     source.write_text("new content", encoding="utf-8")
+    unregistered.write_text("unregistered content", encoding="utf-8")
     (source_root / "container" / "nested").mkdir()
     (source_root / "container" / "empty").mkdir()
     (source_root / "container" / "nested" / "deep").write_text("deep", encoding="utf-8")
@@ -468,6 +526,9 @@ def test_real_rclone_container_retry_replaces_same_metadata_file(
                 pytest.fail("Rclone container retry did not finish")
             time.sleep(0.05)
         assert staged.read_text(encoding="utf-8") == "new content"
+        assert (destination_root / "stage" / "unregistered.txt").read_text(
+            encoding="utf-8"
+        ) == "unregistered content"
         root_uid, child_uid, nested_uid = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
         empty_uid = uuid.uuid4()
         items = {
@@ -479,12 +540,6 @@ def test_real_rclone_container_retry_replaces_same_metadata_file(
         rclone_worker._verify_staging_tree(
             rclone, destination_config, "/", "/stage", items, root_uid
         )
-        (destination_root / "stage" / "extra").write_text("extra", encoding="utf-8")
-        with pytest.raises(ValueError, match="Unexpected staged file"):
-            rclone_worker._verify_staging_tree(
-                rclone, destination_config, "/", "/stage", items, root_uid
-            )
-        (destination_root / "stage" / "extra").unlink()
         publication_execution_id = str(uuid.uuid4())
         publication_job_id, _ = _publish_staged(
             rclone,
@@ -505,6 +560,9 @@ def test_real_rclone_container_retry_replaces_same_metadata_file(
                 pytest.fail("Rclone container publication did not finish")
             time.sleep(0.05)
         assert (destination_root / "published" / "empty").is_dir()
+        assert (destination_root / "published" / "unregistered.txt").read_text(
+            encoding="utf-8"
+        ) == "unregistered content"
         assert not (destination_root / "stage").exists()
     finally:
         try:

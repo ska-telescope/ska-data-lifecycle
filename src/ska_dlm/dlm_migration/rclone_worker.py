@@ -653,7 +653,7 @@ def _record_remote_tree_entry(
     found_files: set[str],
     found_dirs: set[str],
 ) -> str | None:
-    """Validate an Rclone listing entry and return its child directory if any."""
+    """Track a registered entry and return its directory when it needs validation."""
     if not isinstance(entry, dict):
         raise ValueError("Rclone returned an invalid staging entry")
     name, is_dir = entry.get("Name"), entry.get("IsDir")
@@ -663,11 +663,19 @@ def _record_remote_tree_entry(
         raise ValueError("Rclone returned a staging entry without a type")
     relative = posixpath.join(directory, name)
     if is_dir:
-        if relative in found_dirs or relative not in expected_dirs:
+        if relative in expected_files:
+            raise ValueError(f"Staged file {relative!r} has the wrong type")
+        if relative not in expected_dirs:
+            return None
+        if relative in found_dirs:
             raise ValueError(f"Unexpected staged directory {relative!r}")
         found_dirs.add(relative)
         return relative
-    if relative in found_files or relative not in expected_files:
+    if relative in expected_dirs:
+        raise ValueError(f"Staged directory {relative!r} has the wrong type")
+    if relative not in expected_files:
+        return None
+    if relative in found_files:
         raise ValueError(f"Unexpected staged file {relative!r}")
     found_files.add(relative)
     return None
@@ -705,7 +713,7 @@ def _verify_remote_tree(
     source_items: dict[uuid.UUID, DataItem],
     root_uid: uuid.UUID,
 ) -> None:
-    """Check remote paths and types against the copied snapshot without reading payloads."""
+    """Check registered paths while allowing other copied container contents."""
     root = source_items[root_uid]
     fs = _rclone_backend(destination_config)
     remote_path = _storage_remote_path(storage_root, remote_uri).lstrip("/")
@@ -741,7 +749,7 @@ def _verify_remote_tree(
                 found_dirs,
             )
         )
-    if found_files != expected_files or found_dirs != expected_dirs:
+    if not expected_files.issubset(found_files) or found_dirs != expected_dirs:
         raise ValueError("Staged payload does not match the source snapshot")
 
 
