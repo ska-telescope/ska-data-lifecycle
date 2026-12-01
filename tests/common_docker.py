@@ -71,11 +71,13 @@ class DlmTestClientDocker(DlmTestClient):
 
     @override
     def clear_rclone_data(self, path: str):
+        """Remove contents under a test storage path, including empty directories."""
         directory = Path(path)
         try:
             for item in directory.iterdir():
-                if item.is_dir():
+                if item.is_dir() and not item.is_symlink():
                     self.clear_rclone_data(item)
+                    item.rmdir()
                 else:
                     item.unlink()
         except FileNotFoundError:

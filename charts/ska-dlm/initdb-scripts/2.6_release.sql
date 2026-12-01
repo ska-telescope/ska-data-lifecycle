@@ -1,1 +1,0 @@
-../../../setup/DB/2.6_release.sql

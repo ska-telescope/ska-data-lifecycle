@@ -30,7 +30,7 @@ from ska_dlm.dlm_migration.rclone_worker import (
     _remote_retry_enabled,
     _storage_remote_path,
 )
-from ska_dlm.exceptions import UnmetPreconditionForOperation
+from ska_dlm.exceptions import InvalidQueryParameters, UnmetPreconditionForOperation
 
 
 class _Transaction:
@@ -180,10 +180,19 @@ async def test_terminal_failure_resolves_only_the_reserved_destination():
     assert reservation.item_state == ItemState.DELETED
     assert reservation.deleted is True
     assert reservation.UID_deletion is not None
-    reservation.item_state = ItemState.READY
+
+    reservation = DataItem(
+        UID=uid,
+        storage_id=destination_id,
+        item_state=ItemState.READY,
+        deleted=False,
+        UID_deletion=None,
+    )
     with pytest.raises(ValueError, match="not its unused reservation"):
         await rclone_worker._resolve_failed_reservation(Session(), migration)
+    assert reservation.deleted is False
     assert reservation.item_state == ItemState.READY
+    assert reservation.UID_deletion is None
 
 
 def test_stage_path_is_stable_and_separate_from_destination():
@@ -850,6 +859,36 @@ async def test_copy_filters_source_by_identifier_and_ready_state(selector):
     assert "dlm.data_item.deleted IS false" in sql
     assert "dlm.data_item.item_state = %(item_state_1)" in sql
     assert query.params["item_state_1"] == ItemState.READY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source_selector", "destination_id", "parameter"),
+    [
+        ({"uid": "not-a-uuid"}, str(uuid.uuid4()), "uid"),
+        ({"oid": "not-a-uuid"}, str(uuid.uuid4()), "oid"),
+        ({"item_name": "source-item"}, "not-a-uuid", "destination_id"),
+    ],
+)
+async def test_copy_rejects_malformed_uuid_parameters(source_selector, destination_id, parameter):
+    """Malformed selected UUIDs are reported as request validation errors."""
+    source = DataItem(
+        UID=uuid.uuid4(),
+        storage_id=uuid.uuid4(),
+        uri="/source/file",
+        item_type="file",
+        item_state=ItemState.READY,
+    )
+    session = _MigrationSession(source)
+
+    with pytest.raises(InvalidQueryParameters, match=f"Invalid {parameter}"):
+        await dlm_migration_requests._copy_data_item(
+            session,
+            destination_id=destination_id,
+            **source_selector,
+        )
+
+    assert not session.added
 
 
 @pytest.mark.parametrize(

@@ -2,11 +2,41 @@
 """Storage requests tests."""
 
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Event, Lock
 
 import pytest
 
 from ska_dlm.dlm_storage import dlm_storage_requests as ds
+
+
+class _ObservedLock:
+    """Lock that exposes contention and ownership boundaries to concurrency tests."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._state_lock = Lock()
+        self._attempts = 0
+        self._release_count = 0
+        self.second_attempt = Event()
+
+    def __enter__(self):
+        with self._state_lock:
+            self._attempts += 1
+            if self._attempts == 2:
+                self.second_attempt.set()
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, _exc_type, _exc_value, _traceback):
+        with self._state_lock:
+            self._release_count += 1
+        self._lock.release()
+
+    @property
+    def release_count(self):
+        """Return the number of lock-release boundaries observed."""
+        with self._state_lock:
+            return self._release_count
 
 
 def test_get_storage_endpoints_returns_models(monkeypatch):
@@ -252,14 +282,11 @@ def test_rclone_initializes_once_for_concurrent_first_requests(monkeypatch):
     config = _configure_backend(monkeypatch)
     constructor_entered = Event()
     release_constructor = Event()
-    second_config_lookup = Event()
     constructions = []
     rclone = _FakeRclone()
 
     def get_config(_table, params):
         del params
-        if constructor_entered.is_set():
-            second_config_lookup.set()
         return [{"config": config}]
 
     def create_rclone():
@@ -270,12 +297,15 @@ def test_rclone_initializes_once_for_concurrent_first_requests(monkeypatch):
 
     monkeypatch.setattr(ds.DB, "select", get_config)
     monkeypatch.setattr(ds, "Rclone", create_rclone)
+    observed_lock = _ObservedLock()
+    monkeypatch.setattr(ds, "_rclone_lock", observed_lock)
     with ThreadPoolExecutor(max_workers=2) as executor:
         first = executor.submit(ds.rclone_about, "myvolume:/")
         try:
             assert constructor_entered.wait(5)
             second = executor.submit(ds.rclone_about, "myvolume:/")
-            assert second_config_lookup.wait(5)
+            assert observed_lock.second_attempt.wait(5)
+            assert not release_constructor.is_set()
         finally:
             release_constructor.set()
         assert first.result(timeout=5) == {}
@@ -289,16 +319,15 @@ def test_rclone_serializes_concurrent_configuration_and_rpc(monkeypatch):
     config = _configure_backend(monkeypatch)
     first_config_entered = Event()
     release_first = Event()
-    second_config_lookup = Event()
     second_config_entered = Event()
     calls = []
     constructions = []
 
     def get_config(_table, params):
         del params
-        if first_config_entered.is_set():
-            second_config_lookup.set()
         return [{"config": config}]
+
+    observed_lock = _ObservedLock()
 
     class BlockingRclone(_FakeRclone):
         """Block the first configuration call while another request starts."""
@@ -311,17 +340,20 @@ def test_rclone_serializes_concurrent_configuration_and_rpc(monkeypatch):
                     assert release_first.wait(5)
                 else:
                     second_config_entered.set()
+            elif calls.count("operations/about") == 1:
+                assert observed_lock.release_count == 0
             return super().rpc(method, **parameters)
 
     monkeypatch.setattr(ds.DB, "select", get_config)
+    monkeypatch.setattr(ds, "_rclone_lock", observed_lock)
     monkeypatch.setattr(ds, "Rclone", lambda: constructions.append(True) or BlockingRclone())
     with ThreadPoolExecutor(max_workers=2) as executor:
         first = executor.submit(ds.rclone_about, "myvolume:/")
         try:
             assert first_config_entered.wait(5)
             second = executor.submit(ds.rclone_about, "myvolume:/")
-            assert second_config_lookup.wait(5)
-            assert not second_config_entered.wait(0.1)
+            assert observed_lock.second_attempt.wait(5)
+            assert not second_config_entered.is_set()
         finally:
             release_first.set()
         assert first.result(timeout=5) == {}

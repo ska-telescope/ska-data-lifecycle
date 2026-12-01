@@ -3,6 +3,7 @@
 # pylint: disable=protected-access
 
 import uuid
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -41,9 +42,33 @@ async def test_successful_job_persists_publication_intent_before_publish(monkeyp
         complete=False,
     )
     finished = []
+    committed_status = deepcopy(migration.job_status)
+
+    class CommittingTransaction(_Transaction):  # pylint: disable=too-few-public-methods
+        """Expose a transaction's writes to later sessions only after commit."""
+
+        def __init__(self, session):
+            self.session = session
+
+        async def __aexit__(self, exc_type, *_exc_info):
+            if exc_type is None:
+                committed_status.clear()
+                committed_status.update(deepcopy(self.session.migration.job_status))
+            return False
 
     class Session:
         """Provide the transaction and migration lookup used by publication."""
+
+        def __init__(self):
+            self.migration = SimpleNamespace(
+                migration_id=migration.migration_id,
+                job_id=migration.job_id,
+                host_id=migration.host_id,
+                execution_id=migration.execution_id,
+                job_status=deepcopy(committed_status),
+                job_stats=migration.job_stats,
+                complete=migration.complete,
+            )
 
         async def __aenter__(self):
             return self
@@ -53,11 +78,11 @@ async def test_successful_job_persists_publication_intent_before_publish(monkeyp
 
         def begin(self):
             """Return a fake database transaction."""
-            return _Transaction()
+            return CommittingTransaction(self)
 
         async def scalar(self, _statement):
             """Return the migration record."""
-            return migration
+            return self.migration
 
     async def finish(*_args, **_kwargs):
         finished.append(True)
@@ -69,7 +94,7 @@ async def test_successful_job_persists_publication_intent_before_publish(monkeyp
     )
     monkeypatch.setattr(rclone_worker, "_finish_migration", finish)
     assert await _dispatch_migration(Session, 1, object(), "worker-1")
-    assert migration.job_status["_dlm_worker"]["publication_pending"] is True
+    assert committed_status["_dlm_worker"]["publication_pending"] is True
     assert not finished
 
     assert await _dispatch_migration(Session, 1, object(), "worker-1")
@@ -163,7 +188,7 @@ async def test_successful_copy_publishes_verified_snapshot(monkeypatch):
     )
     storage = SimpleNamespace(root_directory="/")
     config = SimpleNamespace(config={"name": "remote", "type": "sftp", "parameters": {}})
-    created = []
+    calls = []
 
     class Session:
         """Return the destination storage."""
@@ -188,16 +213,22 @@ async def test_successful_copy_publishes_verified_snapshot(monkeypatch):
         return {source.UID: source}, []
 
     async def create_tree(*_args):
-        created.append(True)
+        calls.append("create_destination_tree")
 
     async def add_event(**_kwargs):
         pass
 
+    def verify(*_args):
+        calls.append("verify_staging_tree")
+
+    def publish(*_args):
+        calls.append("publish_staged")
+
     monkeypatch.setattr(rclone_worker, "_lock_source_item", lock_source)
     monkeypatch.setattr(rclone_worker, "_load_destination_config", load_destination_config)
     monkeypatch.setattr(rclone_worker, "_validated_source_snapshot", validate_snapshot)
-    monkeypatch.setattr(rclone_worker, "_verify_staging_tree", lambda *_args: None)
-    monkeypatch.setattr(rclone_worker, "_publish_staged", lambda *_args: None)
+    monkeypatch.setattr(rclone_worker, "_verify_staging_tree", verify)
+    monkeypatch.setattr(rclone_worker, "_publish_staged", publish)
     monkeypatch.setattr(rclone_worker, "_create_destination_tree", create_tree)
     monkeypatch.setattr(rclone_worker, "add_outbox_event", add_event)
     monkeypatch.setattr(rclone_worker, "_migration_to_dict", lambda item: dict(item.job_status))
@@ -213,7 +244,7 @@ async def test_successful_copy_publishes_verified_snapshot(monkeypatch):
 
     await rclone_worker._finish_migration(Session(), migration, None, status, None, success=True)
 
-    assert created == [True]
+    assert calls == ["verify_staging_tree", "publish_staged", "create_destination_tree"]
     assert migration.complete is True
     assert migration.job_status["success"] is True
 

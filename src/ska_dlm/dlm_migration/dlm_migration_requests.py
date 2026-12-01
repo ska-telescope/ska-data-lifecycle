@@ -308,14 +308,17 @@ async def copy_data_item(  # noqa: C901
     (2) create a pending migration while preventing concurrent copies of the source item
     (3) return the destination UID and migration ID for asynchronous tracking
 
+    One source selector is required. If multiple selectors are supplied, the route uses
+    UID, then OID, then item_name.
+
     Parameters
     ----------
     item_name
-        data item name, when empty the first 1000 items are returned, by default ""
+        Data item name, used when uid and oid are empty, by default ""
     oid
-        object id, Return data_items referred to by the OID provided, by default ""
+        Object ID, used when uid is empty, by default ""
     uid
-        Return data_item referred to by the UID provided, by default ""
+        Data item UID, taking precedence over oid and item_name, by default ""
     destination_name
         the name of the destination storage volume, by default ""
     destination_id
@@ -390,6 +393,14 @@ async def copy_data_item(  # noqa: C901
         ) from exc
 
 
+def _parse_migration_uuid(value: str, parameter: str) -> uuid.UUID:
+    """Parse a UUID query parameter and report malformed values as request errors."""
+    try:
+        return uuid.UUID(value)
+    except ValueError as exc:
+        raise InvalidQueryParameters(f"Invalid {parameter}: {value!r}") from exc
+
+
 async def _copy_data_item(  # noqa: C901  # pylint: disable=too-many-statements
     session: AsyncSession,
     item_name: str = "",
@@ -409,9 +420,9 @@ async def _copy_data_item(  # noqa: C901  # pylint: disable=too-many-statements
         raise UnmetPreconditionForOperation("A destination storage name or ID is required.")
 
     source_filter = (
-        DataItem.UID == uuid.UUID(uid)
+        DataItem.UID == _parse_migration_uuid(uid, "uid")
         if uid
-        else DataItem.OID == uuid.UUID(oid)
+        else DataItem.OID == _parse_migration_uuid(oid, "oid")
         if oid
         else DataItem.item_name == item_name
     )
@@ -459,7 +470,8 @@ async def _copy_data_item(  # noqa: C901  # pylint: disable=too-many-statements
         destination_filter = (
             destination_storage.storage_name == destination_name
             if destination_name
-            else destination_storage.storage_id == uuid.UUID(destination_id)
+            else destination_storage.storage_id
+            == _parse_migration_uuid(destination_id, "destination_id")
         )
         storage_stmt = (
             select(source_storage, source_config, destination_storage, destination_config)

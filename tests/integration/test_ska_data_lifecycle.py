@@ -64,6 +64,8 @@ def setup_auth(env, request):
 def setup(env):
     """Initialise test storage and rclone configuration."""
     _clear_database()
+    env.clear_rclone_data(ROOT_DIRECTORY1)
+    env.clear_rclone_data(ROOT_DIRECTORY2)
     env.create_rclone_directory(ROOT_DIRECTORY1)
     env.create_rclone_directory(ROOT_DIRECTORY2)
     env.write_rclone_file_content(RCLONE_TEST_FILE_PATH, RCLONE_TEST_FILE_CONTENT)
@@ -373,7 +375,7 @@ def test_copy_failed(env: DlmTestClient):
 
     data_item_record = env.data_item_requests.query_data_item(uid=copy_item_record["uid"])
     assert len(data_item_record) == 1
-    assert data_item_record[0]["item_state"] == "INITIALISED"
+    assert data_item_record[0]["item_state"] == "DELETED"
     assert migration_record[0]["job_status"]["success"] is False
     assert env.data_item_requests.query_data_item(uid=uid)[0]["item_state"] == "READY"
 

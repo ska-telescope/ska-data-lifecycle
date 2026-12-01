@@ -395,7 +395,11 @@ class MigrationSnapshotItem(Base):
 
 
 class MigrationSnapshotEdge(Base):
-    """A parent-child edge captured before a migration copy."""
+    """A migration-scoped parent-child edge captured before copying.
+
+    Edges are separate rows because a source item may have multiple parents;
+    keeping them normalized also makes snapshot comparison practical for large trees.
+    """
 
     # pylint: disable=too-few-public-methods
     __tablename__ = "migration_snapshot_edge"
