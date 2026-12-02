@@ -1,3 +1,5 @@
+--liquibase formatted sql
+
 -- SQL script for release 2.6
 
 --changeset dlm:2.6-migration
@@ -56,3 +58,23 @@ CREATE TABLE IF NOT EXISTS dlm.migration_snapshot_edge (
     child_uid uuid NOT NULL,
     PRIMARY KEY (migration_id, parent_uid, child_uid)
 );
+
+--changeset dlm:migration-item-state-enum
+ALTER TYPE dlm.item_state ADD VALUE IF NOT EXISTS 'CONSTRUCTING';
+ALTER TYPE dlm.item_state ADD VALUE IF NOT EXISTS 'IRRECONCILABLE';
+
+--changeset dlm:migration-item-state-backfill
+UPDATE dlm.data_item AS destination
+SET item_state = CASE
+        WHEN migration.job_status ->> 'reconciliation_required' = 'true'
+            THEN 'IRRECONCILABLE'::dlm.item_state
+        ELSE 'CONSTRUCTING'::dlm.item_state
+    END,
+    uid_deletion = NULL
+FROM dlm.migration AS migration
+WHERE destination.uid = migration.destination_uid
+  AND destination.uid <> migration.uid
+  AND destination.storage_id = migration.destination_storage_id
+  AND destination.item_state = 'INITIALISED'
+  AND destination.deleted = FALSE
+  AND migration.complete = FALSE;

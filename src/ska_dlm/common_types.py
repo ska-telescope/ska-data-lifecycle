@@ -82,10 +82,15 @@ class ItemState(str, Enum):
     """Item state."""
 
     INITIALISED = "INITIALISED"
+    CONSTRUCTING = "CONSTRUCTING"
+    IRRECONCILABLE = "IRRECONCILABLE"
     READY = "READY"
     CORRUPTED = "CORRUPTED"
     EXPIRED = "EXPIRED"
     DELETED = "DELETED"
+
+
+MIGRATION_ITEM_STATES = (ItemState.CONSTRUCTING, ItemState.IRRECONCILABLE)
 
 
 class OutboxStatus(str, Enum):

@@ -375,7 +375,9 @@ def test_copy_failed(env: DlmTestClient):
 
     data_item_record = env.data_item_requests.query_data_item(uid=copy_item_record["uid"])
     assert len(data_item_record) == 1
-    assert data_item_record[0]["item_state"] == "DELETED"
+    assert data_item_record[0]["item_state"] == "IRRECONCILABLE"
+    assert data_item_record[0]["deleted"] is False
+    assert data_item_record[0]["uid_deletion"] is None
     assert migration_record[0]["job_status"]["success"] is False
     assert env.data_item_requests.query_data_item(uid=uid)[0]["item_state"] == "READY"
 

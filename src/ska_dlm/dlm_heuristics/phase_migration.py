@@ -4,7 +4,7 @@ from uuid import UUID
 
 from sqlalchemy import select, update
 
-from ska_dlm.common_types import PhaseType
+from ska_dlm.common_types import MIGRATION_ITEM_STATES, PhaseType
 from ska_dlm.dlm_db.models import DataItem, Storage
 from ska_dlm.dlm_migration import _copy_data_item
 
@@ -40,6 +40,7 @@ class IncreaseOidPhaseHeuristic(BaseHeuristic):
             oid_stmt = select(DataItem).where(
                 DataItem.OID == oid,
                 DataItem.deleted.is_(False),
+                DataItem.item_state.not_in(MIGRATION_ITEM_STATES),
             )
             oid_result = await self.session.execute(oid_stmt)
             source_data_item = oid_result.scalar()
@@ -81,6 +82,7 @@ class IncreaseOidPhaseHeuristic(BaseHeuristic):
             uid_stmt = select(Storage.storage_phase, DataItem.UID).where(
                 DataItem.OID == oid,
                 DataItem.deleted.is_(False),
+                DataItem.item_state.not_in(MIGRATION_ITEM_STATES),
                 DataItem.storage_id == Storage.storage_id,
             )
             uid_result = await self.session.execute(uid_stmt)
@@ -96,7 +98,7 @@ class IncreaseOidPhaseHeuristic(BaseHeuristic):
                     )
                 new_actual_phase = combine_result.data["actual_phase"]
             else:
-                new_actual_phase = target_phase
+                new_actual_phase = current_phase
 
             if new_actual_phase >= target_phase or PHASE_ORDER.get(
                 new_actual_phase, float("inf")
@@ -121,10 +123,11 @@ class IncreaseOidPhaseHeuristic(BaseHeuristic):
                 )
 
             return HeuristicResult(
-                False,
-                f"Copy operation did not reach target phase {target_phase}; "
-                f"new actual phase is {new_actual_phase}",
+                True,
+                f"Queued migration toward target phase {target_phase}; "
+                f"current actual phase remains {new_actual_phase}",
                 {
+                    "status": "queued",
                     "oid": oid,
                     "new_uid": new_uid,
                     "target_storage_id": target_storage_id,
@@ -156,6 +159,7 @@ class IdentifyTargetStorageHeuristic(BaseHeuristic):
             uid_stmt = select(Storage.storage_phase, DataItem.storage_id).where(
                 DataItem.OID == oid,
                 DataItem.deleted.is_(False),
+                DataItem.item_state.not_in(MIGRATION_ITEM_STATES),
                 DataItem.storage_id == Storage.storage_id,
             )
             uid_result = await self.session.execute(uid_stmt)

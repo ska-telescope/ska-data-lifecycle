@@ -6,7 +6,7 @@ from uuid import UUID
 
 from sqlalchemy import func, select, update
 
-from ska_dlm.common_types import ItemState, PhaseType
+from ska_dlm.common_types import MIGRATION_ITEM_STATES, ItemState, PhaseType
 from ska_dlm.dlm_db.models import DataItem, DataItemChildren, Storage
 from ska_dlm.dlm_storage import dlm_storage_requests
 
@@ -118,6 +118,7 @@ class DeleteUidHeuristic(BaseHeuristic):
         uid_stmt = select(DataItem, Storage.storage_phase).where(
             DataItem.OID == oid,
             DataItem.deleted.is_(False),
+            DataItem.item_state.not_in(MIGRATION_ITEM_STATES),
             DataItem.storage_id == Storage.storage_id,
         )
         uid_result = await self.session.execute(uid_stmt)
@@ -222,8 +223,9 @@ class DeleteUidHeuristic(BaseHeuristic):
                 DataItem.UID.in_(
                     select(DataItemChildren.data_item_uid).where(
                         DataItemChildren.parent_data_item_uid == uid
-                    )
-                )
+                    ),
+                ),
+                DataItem.item_state.not_in(MIGRATION_ITEM_STATES),
             )
             .values(
                 item_state=ItemState.DELETED,
@@ -268,6 +270,36 @@ class DeleteUidHeuristic(BaseHeuristic):
 
             if not data_item:
                 return HeuristicResult(False, f"No data found for UID {uid}")
+
+            if data_item.item_state in MIGRATION_ITEM_STATES:
+                return HeuristicResult(False, f"UID {uid} is protected by its migration state")
+            if data_item.item_type == "container":
+                links = (
+                    select(
+                        DataItemChildren.parent_data_item_uid.label("parent_uid"),
+                        DataItemChildren.data_item_uid.label("child_uid"),
+                    )
+                    .union(
+                        select(DataItem.parents, DataItem.UID).where(DataItem.parents.is_not(None))
+                    )
+                    .cte("deletion_links")
+                )
+                tree = (
+                    select(DataItem.UID.label("uid"))
+                    .where(DataItem.UID == uid)
+                    .cte("deletion_tree", recursive=True)
+                )
+                tree = tree.union(
+                    select(links.c.child_uid).join(tree, links.c.parent_uid == tree.c.uid)
+                )
+                protected_child = await self.session.scalar(
+                    select(DataItem.UID)
+                    .join(tree, DataItem.UID == tree.c.uid)
+                    .where(DataItem.item_state.in_(MIGRATION_ITEM_STATES))
+                    .limit(1)
+                )
+                if protected_child is not None:
+                    return HeuristicResult(False, "Container has a protected migration descendant")
 
             if not data_item.OID:
                 return HeuristicResult(False, f"UID {uid} has no associated OID")
@@ -353,6 +385,7 @@ class UidExpiryHeuristic(BaseHeuristic):
             stmt = select(DataItem.UID).where(
                 DataItem.UID_expiration < func.now(),  # pylint: disable=not-callable
                 DataItem.deleted.is_(False),
+                DataItem.item_state.not_in(MIGRATION_ITEM_STATES),
             )
             result = await self.session.execute(stmt)
             expired_rows = result.fetchall()
@@ -407,6 +440,7 @@ class OidExpiryHeuristic(BaseHeuristic):
                 .where(
                     DataItem.OID_expiration < func.now(),  # pylint: disable=not-callable
                     DataItem.deleted.is_(False),
+                    DataItem.item_state.not_in(MIGRATION_ITEM_STATES),
                     DataItem.OID.is_not(None),
                 )
             )
@@ -422,6 +456,7 @@ class OidExpiryHeuristic(BaseHeuristic):
                 update_stmt = (
                     update(DataItem)
                     .where(DataItem.OID == oid, DataItem.deleted.is_(False))
+                    .where(DataItem.item_state.not_in(MIGRATION_ITEM_STATES))
                     .values(target_phase=PhaseType.PLASMA, OID_expiration=oid_expiration)
                 )
                 logger.info(
@@ -436,6 +471,7 @@ class OidExpiryHeuristic(BaseHeuristic):
                 uid_stmt = select(DataItem.UID).where(
                     DataItem.OID == oid,
                     DataItem.deleted.is_(False),
+                    DataItem.item_state.not_in(MIGRATION_ITEM_STATES),
                 )
                 uid_result = await self.session.execute(uid_stmt)
                 uid_rows = uid_result.fetchall()

@@ -12,10 +12,65 @@ from ska_dlm.dlm_migration import rclone_worker
 # pylint: disable=protected-access
 
 
+def test_publication_receipt_rejects_another_attempts_owned_stage():
+    """Reservation ownership alone cannot prove publication of this execution."""
+    source = DataItem(UID=uuid.uuid4(), item_type="file")
+    migration = SimpleNamespace(
+        destination_uid=uuid.uuid4(), destination_path="/destination", execution_id=uuid.uuid4()
+    )
+    stage_execution = uuid.uuid4()
+    stage = rclone_worker._migration_stage_path(
+        migration.destination_path, migration.destination_uid, stage_execution
+    )
+    receipt = {
+        "version": 2,
+        "execution_id": str(migration.execution_id),
+        "stage_execution_id": str(stage_execution),
+        "source_uid": str(source.UID),
+        "destination_uid": str(migration.destination_uid),
+        "destination_path": migration.destination_path,
+        "staging_path": stage,
+        "item_type": "file",
+    }
+    assert not rclone_worker._validate_publication_receipt(
+        receipt, migration, source, migration.destination_path, stage
+    )
+    with pytest.raises(ValueError, match="different copy execution"):
+        rclone_worker._owned_staging_path(migration, receipt)
+    migration.execution_id = stage_execution
+    receipt["execution_id"] = str(stage_execution)
+    assert rclone_worker._validate_publication_receipt(
+        receipt, migration, source, migration.destination_path, stage
+    )
+
+
+@pytest.mark.parametrize("invalid_history", ["unowned", "malformed", "over-budget"])
+def test_copy_claim_rejects_invalid_abandoned_stage_history(invalid_history):
+    """A retry cannot retain arbitrary paths or exceed its durable attempt budget."""
+    migration = SimpleNamespace(destination_uid=uuid.uuid4(), destination_path="/destination")
+    legacy = rclone_worker._migration_stage_path(
+        migration.destination_path, migration.destination_uid
+    )
+    paths = {
+        "unowned": ["/unrelated"],
+        "malformed": [f"{legacy}-not-an-execution"],
+        "over-budget": [legacy, f"{legacy}-{uuid.uuid4().hex}"],
+    }
+    row = SimpleNamespace(config={"name": "local"}, root_directory="/")
+    with pytest.raises(ValueError):
+        rclone_worker._claim_staged_copy(
+            migration,
+            "worker",
+            DataItem(uri="/source", item_type="file"),
+            (row, row, row, row),
+            {"retry_count": 1, "abandoned_staging_paths": paths[invalid_history]},
+        )
+
+
 @pytest.mark.asyncio
 # pylint: disable-next=too-many-locals
-async def test_remote_retry_reuses_staging_path(monkeypatch):
-    """A remote migration retries against its stable staging key."""
+async def test_remote_retry_isolates_staging_path(monkeypatch):
+    """A remote migration retries without writing into its previous attempt."""
     source_uid = uuid.uuid4()
     migration = SimpleNamespace(
         migration_id=1,
@@ -23,6 +78,7 @@ async def test_remote_retry_reuses_staging_path(monkeypatch):
         source_storage_id=uuid.uuid4(),
         destination_storage_id=uuid.uuid4(),
         destination_path="/destination/file",
+        destination_uid=uuid.uuid4(),
         job_id=27,
         execution_id=uuid.uuid4(),
         host_id="worker-1",
@@ -55,7 +111,9 @@ async def test_remote_retry_reuses_staging_path(monkeypatch):
     monkeypatch.setattr(rclone_worker, "_load_copy_context", load_context)
     monkeypatch.setattr(rclone_worker, "_validated_source_snapshot", validate_snapshot)
     worker_state = {
-        "staging_path": "/destination/file.staging",
+        "staging_path": rclone_worker._migration_stage_path(
+            migration.destination_path, migration.destination_uid
+        ),
         "source_fingerprint": "same",
         "retry_enabled": True,
         "retry_count": 3,
@@ -68,13 +126,16 @@ async def test_remote_retry_reuses_staging_path(monkeypatch):
     assert submission.kind == "copy"
     execution_id = submission.execution_id
     copy_arguments = submission.arguments
-    assert copy_arguments[6] == "/destination/file.staging"
+    assert copy_arguments[6] != worker_state["staging_path"]
+    assert execution_id.hex in copy_arguments[6]
     assert migration.job_id is None
     assert migration.execution_id == execution_id
     assert str(execution_id) == copy_arguments[-1]
     assert migration.job_status["reconciliation_required"] is True
     assert migration.job_status["_dlm_worker"]["retry_count"] == 4
-    assert migration.job_status["_dlm_worker"]["staging_path"] == worker_state["staging_path"]
+    assert migration.job_status["_dlm_worker"]["abandoned_staging_paths"] == [
+        worker_state["staging_path"]
+    ]
 
     class CaptureRclone:  # pylint: disable=too-few-public-methods
         """Capture the retry's actual backend and copy options."""
@@ -85,7 +146,7 @@ async def test_remote_retry_reuses_staging_path(monkeypatch):
         def rpc(self, method, **parameters):
             """Record each RPC and return a copy job."""
             self.calls.append((method, parameters))
-            return {"jobid": 42} if method == "operations/copyfile" else {}
+            return {"jobid": 42} if method == "operations/copyfile" else {"item": None}
 
     rclone = CaptureRclone()
     rclone_worker._execute_rclone_copy(rclone, *copy_arguments)
@@ -93,7 +154,7 @@ async def test_remote_retry_reuses_staging_path(monkeypatch):
         "leave_parts_on_error": True,
         "no_check_bucket": True,
     }
-    assert rclone.calls[2][0] == "operations/copyfile"
+    assert rclone.calls[3][0] == "operations/copyfile"
 
 
 @pytest.mark.asyncio
@@ -244,6 +305,7 @@ async def test_remote_failure_without_retry_classification_is_quarantined(monkey
     """A missing error classification must not trigger an unsafe retry."""
     migration = SimpleNamespace(
         job_id=27,
+        destination_uid=None,
         execution_id=uuid.uuid4(),
         job_status={"finished": False, "_dlm_worker": {"retry_enabled": True, "retry_count": 0}},
         job_stats=None,

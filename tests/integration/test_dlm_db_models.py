@@ -3,11 +3,14 @@
 """Unit tests for DLM SQLAlchemy models."""
 
 # pylint: disable=protected-access
+# pylint: disable=redefined-outer-name
 
 import asyncio
 import os
 import uuid
 from collections.abc import AsyncGenerator
+from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 from sqlalchemy import delete, func, select, text
@@ -33,9 +36,321 @@ from ska_dlm.dlm_db import (
     StorageInterface,
     StorageType,
 )
+from ska_dlm.dlm_heuristics.lifecycle import DeleteUidHeuristic
+from ska_dlm.dlm_heuristics.storage import HighWaterMarkHeuristic
 from ska_dlm.dlm_migration import rclone_worker
 from ska_dlm.dlm_migration.dlm_migration_requests import _copy_data_item
 from ska_dlm.exceptions import UnmetPreconditionForOperation
+
+
+@pytest.fixture
+async def constructing_migration(session):
+    """Provide a reserved destination and durable interrupted copy snapshot."""
+    return await _create_constructing_migration(session)
+
+
+async def _create_constructing_migration(session):
+    """Create the rows shared by recovery and destination-state tests."""
+    location = Location(
+        location_name=f"state-{uuid.uuid4()}", location_type=LocationType.LOCAL_DEV
+    )
+    session.add(location)
+    await session.flush()
+    storage = Storage(
+        location_id=location.location_id,
+        storage_name=f"state-{uuid.uuid4()}",
+        storage_type=StorageType.FILESYSTEM,
+        storage_interface=StorageInterface.POSIX,
+        root_directory="/",
+    )
+    session.add(storage)
+    await session.flush()
+    source = DataItem(
+        UID=uuid.uuid4(),
+        storage_id=storage.storage_id,
+        uri="/source",
+        item_type="file",
+        item_state=ItemState.READY,
+        deleted=False,
+    )
+    destination = DataItem(
+        UID=uuid.uuid4(),
+        storage_id=storage.storage_id,
+        uri="/destination",
+        item_type="file",
+        item_state=ItemState.CONSTRUCTING,
+        deleted=False,
+    )
+    session.add_all([source, destination])
+    await session.flush()
+    execution_id = uuid.uuid4()
+    migration = Migration(
+        uid=source.UID,
+        destination_uid=destination.UID,
+        destination_path=destination.uri,
+        source_storage_id=storage.storage_id,
+        destination_storage_id=storage.storage_id,
+        execution_id=execution_id,
+        job_id=17,
+        host_id="vanished-worker",
+        complete=False,
+        job_status={
+            "finished": False,
+            "_dlm_worker": {
+                "snapshot_ready": True,
+                "retry_count": 0,
+                "stage_execution_id": str(execution_id),
+                "staging_path": rclone_worker._migration_stage_path(
+                    destination.uri, destination.UID, execution_id
+                ),
+            },
+        },
+    )
+    session.add(migration)
+    await session.flush()
+    await rclone_worker._capture_source_snapshot(session, migration)
+    await session.flush()
+    return source, destination, migration
+
+
+@pytest.mark.integration_test
+@pytest.mark.asyncio
+async def test_replacement_generation_recovers_only_after_owner_lease_release(engine):
+    """A real PostgreSQL generation lease prevents adoption until its owner exits."""
+    factory = sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+    name = f"recovery-{uuid.uuid4()}"
+    owner = await rclone_worker._WorkerLease.acquire(engine, name)
+    replacement = None
+    migration_id = storage_id = location_id = None
+    try:
+        async with factory() as db_session:
+            async with db_session.begin():
+                source, destination, migration = await _create_constructing_migration(db_session)
+                migration.host_id = owner.owner_id
+                migration_id = migration.migration_id
+                storage_id = source.storage_id
+                location_id = (await db_session.get(Storage, storage_id)).location_id
+                old_execution = migration.execution_id
+                destination_uid = destination.UID
+        observer = await rclone_worker._WorkerLease.acquire(engine, f"{name}-observer")
+        try:
+            await rclone_worker._reconcile_orphaned_migrations(
+                factory, observer, observer.owner_id
+            )
+            async with factory() as db_session:
+                migration = await db_session.get(Migration, migration_id)
+                assert migration.host_id == owner.owner_id
+                assert migration.execution_id == old_execution
+        finally:
+            await observer.close()
+        await owner.close()
+        replacement = await rclone_worker._WorkerLease.acquire(engine, name)
+        assert replacement.owner_id != owner.owner_id
+        await rclone_worker._reconcile_orphaned_migrations(
+            factory, replacement, replacement.owner_id
+        )
+        async with factory() as db_session:
+            migration = await db_session.get(Migration, migration_id)
+            destination = await db_session.get(DataItem, destination_uid)
+            assert migration.host_id == replacement.owner_id
+            assert migration.execution_id is None
+            assert migration.job_id is None
+            assert migration.job_status["_dlm_worker"]["retry_count"] == 1
+            assert migration.job_status["previous_execution_id"] == str(old_execution)
+            assert destination.item_state == ItemState.CONSTRUCTING
+    finally:
+        await owner.close()
+        if replacement is not None:
+            await replacement.close()
+        if migration_id is not None:
+            async with factory() as db_session:
+                async with db_session.begin():
+                    await db_session.execute(
+                        delete(Migration).where(Migration.migration_id == migration_id)
+                    )
+                    await db_session.execute(
+                        delete(DataItem).where(DataItem.storage_id == storage_id)
+                    )
+                    await db_session.execute(
+                        delete(Storage).where(Storage.storage_id == storage_id)
+                    )
+                    await db_session.execute(
+                        delete(Location).where(Location.location_id == location_id)
+                    )
+
+
+@pytest.mark.integration_test
+@pytest.mark.asyncio
+@pytest.mark.parametrize("quarantined", [False, True])
+async def test_state_backfill_preserves_historical_deletion(
+    session, constructing_migration, quarantined
+):
+    """Backfill touches only active INITIALISED destination reservations."""
+    source, destination, migration = constructing_migration
+    destination.item_state = ItemState.INITIALISED
+    migration.job_status = {"reconciliation_required": quarantined}
+    deleted = DataItem(UID=uuid.uuid4(), item_state=ItemState.DELETED, deleted=True)
+    session.add(deleted)
+    await session.flush()
+    sql = Path("setup/DB/2.6_release.sql").read_text(encoding="utf-8")
+    backfill = sql.split("--changeset dlm:migration-item-state-backfill", 1)[1]
+    await session.execute(text(backfill))
+    await session.refresh(destination)
+    await session.refresh(deleted)
+    assert destination.item_state == (
+        ItemState.IRRECONCILABLE if quarantined else ItemState.CONSTRUCTING
+    )
+    assert destination.deleted is False
+    assert deleted.item_state == ItemState.DELETED
+    assert deleted.deleted is True
+    assert source.item_state == ItemState.READY
+
+
+@pytest.mark.integration_test
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exhausted", [False, True])
+async def test_interrupted_copy_recovery_retains_attempt_budget(
+    session, constructing_migration, exhausted, monkeypatch
+):
+    """Recovery either fences the old copy or retains an exhausted destination."""
+    source, destination, migration = constructing_migration
+    state = migration.job_status["_dlm_worker"]
+    old_stage = state["staging_path"]
+    old_execution = migration.execution_id
+    migration.job_status = {
+        "finished": False,
+        "reconciliation_required": True,
+        "_dlm_worker": {**state, "retry_count": 4 if exhausted else 0},
+    }
+    await session.flush()
+    assert await rclone_worker._recover_interrupted_migration(session, migration, "new-worker")
+    assert source.item_state == ItemState.READY
+    assert destination.deleted is False
+    assert destination.UID_deletion is None
+    if exhausted:
+        assert destination.item_state == ItemState.IRRECONCILABLE
+        assert migration.complete is True
+        assert migration.job_status["staging_cleanup_path"] == old_stage
+        assert (
+            await session.scalar(
+                select(func.count())  # pylint: disable=not-callable
+                .select_from(MigrationSnapshotItem)
+                .where(MigrationSnapshotItem.migration_id == migration.migration_id)
+            )
+            == 1
+        )
+    else:
+        assert destination.item_state == ItemState.CONSTRUCTING
+        assert migration.execution_id is None
+        assert migration.job_id is None
+        assert migration.host_id == "new-worker"
+        assert migration.job_status["previous_execution_id"] == str(old_execution)
+        assert migration.job_status["_dlm_worker"]["retry_count"] == 1
+        await session.flush()
+        config = StorageConfig(config={"name": "local", "type": "local"})
+        storage = await session.get(Storage, migration.destination_storage_id)
+
+        async def load_context(*_args):
+            return storage, config, storage, config
+
+        monkeypatch.setattr(rclone_worker, "_load_copy_context", load_context)
+        monkeypatch.setattr(
+            rclone_worker, "_utc_now", lambda: datetime.max.replace(tzinfo=timezone.utc)
+        )
+        submission = await rclone_worker._dispatch_queued_migration(
+            session, migration, None, "new-worker"
+        )
+        assert submission is not None
+        assert submission.arguments[6] != old_stage
+        assert migration.job_status["_dlm_worker"]["abandoned_staging_paths"] == [old_stage]
+        assert migration.execution_id != old_execution
+
+
+@pytest.mark.integration_test
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_evidence", ["execution", "history", "reservation"])
+async def test_invalid_retained_copy_evidence_requires_manual_reconciliation(
+    session, constructing_migration, monkeypatch, invalid_evidence
+):
+    """Unsafe saved stages cannot be published or silently completed as failed."""
+    source, destination, migration = constructing_migration
+    worker_state = dict(migration.job_status["_dlm_worker"])
+    if invalid_evidence == "execution":
+        execution = uuid.uuid4()
+        worker_state.update(
+            stage_execution_id=str(execution),
+            staging_path=rclone_worker._migration_stage_path(
+                destination.uri, destination.UID, execution
+            ),
+        )
+    elif invalid_evidence == "history":
+        worker_state["abandoned_staging_paths"] = 123
+    else:
+        migration.destination_uid = source.UID
+    migration.job_status = {"finished": False, "_dlm_worker": worker_state}
+    storage = await session.get(Storage, migration.destination_storage_id)
+    config = StorageConfig(config={"name": "local", "type": "local"})
+
+    async def load_context(*_args):
+        return storage, config, storage, config
+
+    monkeypatch.setattr(rclone_worker, "_load_copy_context", load_context)
+    assert (
+        await rclone_worker._dispatch_queued_migration(session, migration, None, "replacement")
+        is None
+    )
+    assert migration.complete is False
+    assert migration.job_status["reconciliation_required"] is True
+    assert destination.item_state == (
+        ItemState.CONSTRUCTING if invalid_evidence == "reservation" else ItemState.IRRECONCILABLE
+    )
+    assert source.item_state == ItemState.READY
+    assert destination.deleted is False
+    assert migration.job_status["staging_cleanup_required"] is True
+
+
+@pytest.mark.integration_test
+@pytest.mark.asyncio
+async def test_new_states_are_not_expired_or_usable_replicas(session, constructing_migration):
+    """Protected reservations neither count toward resilience nor get deleted."""
+    source, destination, _ = constructing_migration
+    source.OID = destination.OID = uuid.uuid4()
+    storage = await session.get(Storage, source.storage_id)
+    storage.storage_phase = PhaseType.SOLID
+    await session.flush()
+    for state in (ItemState.CONSTRUCTING, ItemState.IRRECONCILABLE):
+        destination.item_state = state
+        await session.flush()
+        result = await DeleteUidHeuristic(session).execute(destination.UID)
+        assert result.success is False
+        assert destination.deleted is False
+        phases = await HighWaterMarkHeuristic(session)._phase_after_uid_removed(
+            source.OID, source.UID
+        )
+        assert phases == PhaseType.GAS
+
+
+@pytest.mark.integration_test
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", [ItemState.CONSTRUCTING, ItemState.IRRECONCILABLE])
+async def test_container_deletion_protects_nested_migration_destinations(
+    session, constructing_migration, state
+):
+    """Protection follows both child edges and parent pointers transitively."""
+    source, destination, _ = constructing_migration
+    source.item_type = "container"
+    child = DataItem(UID=uuid.uuid4(), item_type="container", item_state=ItemState.READY)
+    session.add(child)
+    await session.flush()
+    session.add(DataItemChildren(parent_data_item_uid=source.UID, data_item_uid=child.UID))
+    destination.parents = child.UID
+    destination.item_state = state
+    await session.flush()
+    result = await DeleteUidHeuristic(session).execute(source.UID)
+    assert result.success is False
+    assert "protected migration descendant" in result.message
+    assert destination.deleted is False
+    assert source.deleted is False
 
 
 def test_table_names():
@@ -233,7 +548,7 @@ async def test_failed_migration_reservation_rolls_back_with_outbox(engine, monke
                         )
                         for uid, state in (
                             (source_uid, ItemState.READY),
-                            (destination_uid, ItemState.INITIALISED),
+                            (destination_uid, ItemState.CONSTRUCTING),
                         )
                     ]
                 )
@@ -271,7 +586,7 @@ async def test_failed_migration_reservation_rolls_back_with_outbox(engine, monke
                 migration = await db_session.get(Migration, migration_id)
                 reservation = await db_session.get(DataItem, destination_uid)
                 assert migration.complete is False
-                assert reservation.item_state == ItemState.INITIALISED
+                assert reservation.item_state == ItemState.CONSTRUCTING
                 await rclone_worker._capture_source_snapshot(db_session, migration)
                 await rclone_worker._finish_migration(
                     db_session,
@@ -282,16 +597,16 @@ async def test_failed_migration_reservation_rolls_back_with_outbox(engine, monke
                     success=False,
                 )
                 assert migration.complete is True
-                assert reservation.item_state == ItemState.DELETED
-                assert reservation.deleted is True
-                assert reservation.UID_deletion is not None
+                assert reservation.item_state == ItemState.IRRECONCILABLE
+                assert reservation.deleted is False
+                assert reservation.UID_deletion is None
         async with factory() as db_session:
             count = await db_session.scalar(
                 select(func.count())  # pylint: disable=not-callable
                 .select_from(MigrationSnapshotItem)
                 .where(MigrationSnapshotItem.migration_id == migration_id)
             )
-            assert count == 0
+            assert count == 1
     finally:
         async with factory() as db_session:
             async with db_session.begin():
@@ -493,7 +808,8 @@ async def test_local_publication_recovers_after_database_rollback(
                     )
                     assert migration.complete is False
                     assert migration.job_status["reconciliation_required"] is True
-                    assert reservation.item_state == ItemState.INITIALISED
+                    assert reservation.item_state == ItemState.IRRECONCILABLE
+                    assert reservation.deleted is False
             assert final.read_bytes() == b"unrelated destination"
             return
 

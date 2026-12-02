@@ -160,8 +160,10 @@ async def test_publication_receipt_is_prepared_before_any_move(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("receipt_ready", [True, False])
 async def test_publication_claim_submits_move_asynchronously(  # pylint: disable=too-many-locals
     monkeypatch,
+    receipt_ready,
 ):
     """A committed publication claim launches an Rclone job instead of blocking."""
     source_uid = uuid.uuid4()
@@ -234,6 +236,21 @@ async def test_publication_claim_submits_move_asynchronously(  # pylint: disable
     monkeypatch.setattr(rclone_worker, "_load_destination_config", load_destination_config)
     monkeypatch.setattr(rclone_worker, "_publish_staged", lambda *_args: (42, "sync/move async"))
 
+    receipt = migration.job_status["_dlm_worker"]["publication_receipt"]
+    prepared = []
+
+    async def prepare_receipt(_session, item, _rclone, status, _stats, *, success):
+        assert success is True
+        prepared.append(True)
+        item.job_status = {
+            **status,
+            "_dlm_worker": {**status["_dlm_worker"], "publication_receipt": receipt},
+        }
+
+    if not receipt_ready:
+        migration.job_status["_dlm_worker"].pop("publication_receipt")
+        monkeypatch.setattr(rclone_worker, "_finish_migration", prepare_receipt)
+
     claim = await rclone_worker._dispatch_publication(
         Session(),
         migration,
@@ -248,6 +265,7 @@ async def test_publication_claim_submits_move_asynchronously(  # pylint: disable
     worker_state = migration.job_status["_dlm_worker"]
     assert worker_state["publication_submission_pending"] is True
     assert claim.arguments[-1] == str(claim.execution_id)
+    assert prepared == ([] if receipt_ready else [True])
 
     def session_factory():
         return PublicationSession()
@@ -265,8 +283,31 @@ async def test_publication_claim_submits_move_asynchronously(  # pylint: disable
 
 
 @pytest.mark.asyncio
-async def test_publication_error_requires_reconciliation(monkeypatch):
-    """A failed publication may have changed remote storage and must not be terminal."""
+async def test_failed_receipt_preparation_does_not_claim_publication(monkeypatch):
+    """A receipt validation failure stops before preparing a move claim."""
+    migration = SimpleNamespace(job_status={"finished": True, "success": True})
+    worker_state = {}
+
+    async def fail_receipt(_session, item, _rclone, status, _stats, *, success):
+        assert success is True
+        item.job_status = {
+            **status,
+            "reconciliation_required": True,
+            "error": "Source data-item tree changed after the copy was started",
+            "_dlm_worker": worker_state,
+        }
+
+    monkeypatch.setattr(rclone_worker, "_finish_migration", fail_receipt)
+    result = await rclone_worker._dispatch_publication(
+        None, migration, None, 1, migration.job_status, None, worker_state
+    )
+    assert result is True
+    assert migration.job_status["reconciliation_required"] is True
+
+
+@pytest.mark.asyncio
+async def test_transient_publication_verification_is_retried(monkeypatch):
+    """A transport outage during verification leaves construction recoverable."""
     source = DataItem(UID=uuid.uuid4(), uri="/source", item_type="file")
     migration = SimpleNamespace(
         migration_id=1,
@@ -337,9 +378,9 @@ async def test_publication_error_requires_reconciliation(monkeypatch):
 
     assert migration.complete is False
     assert migration.completion_date is None
-    assert migration.job_status["success"] is False
-    assert migration.job_status["reconciliation_required"] is True
-    assert "connection lost during verification" in migration.job_status["error"]
+    assert migration.job_status["success"] is True
+    assert not migration.job_status.get("reconciliation_required")
+    assert "connection lost during verification" in migration.job_status["verification_error"]
     assert len(events) == 1
 
 
@@ -515,6 +556,8 @@ async def test_missing_source_after_copy_keeps_reservation_for_reconciliation(mo
         migration_id=1,
         destination_uid=uuid.uuid4(),
         destination_path="/destination",
+        destination_storage_id=uuid.uuid4(),
+        uid=None,
         job_status=None,
         complete=False,
         completion_date=None,
@@ -527,6 +570,7 @@ async def test_missing_source_after_copy_keeps_reservation_for_reconciliation(mo
         pass
 
     monkeypatch.setattr(rclone_worker, "_lock_source_item", missing_source)
+    monkeypatch.setattr(rclone_worker, "_resolve_failed_reservation", ignore)
     monkeypatch.setattr(rclone_worker, "_cleanup_partial_destination", ignore)
     monkeypatch.setattr(rclone_worker, "add_outbox_event", ignore)
     monkeypatch.setattr(rclone_worker, "_migration_to_dict", lambda item: dict(item.job_status))
@@ -581,8 +625,12 @@ async def test_persisted_invalid_paths_never_start_copy(
     async def finish(_session, _migration, _rclone, status, _stats, *, success):
         finished.append((status, success))
 
+    async def reconcile(_session, _migration, status, error):
+        finished.append(({**status, "error": error, "reconciliation_required": True}, False))
+
     monkeypatch.setattr(rclone_worker, "_load_copy_context", load_context)
     monkeypatch.setattr(rclone_worker, "_finish_migration", finish)
+    monkeypatch.setattr(rclone_worker, "_require_reconciliation", reconcile)
     rclone = type("Rclone", (), {"rpc": lambda *_args, **_kwargs: pytest.fail("unexpected RPC")})()
     assert (
         await rclone_worker._dispatch_queued_migration(Session(), migration, rclone, "worker")
@@ -590,6 +638,7 @@ async def test_persisted_invalid_paths_never_start_copy(
     )
     assert len(finished) == 1
     assert finished[0][1] is False
+    assert finished[0][0].get("reconciliation_required", False) is bool(staging_path)
 
 
 @pytest.mark.asyncio

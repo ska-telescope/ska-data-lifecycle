@@ -228,6 +228,7 @@ async def test_terminal_failure_resolves_only_the_reserved_destination():
         UID=uid, storage_id=destination_id, item_state=ItemState.INITIALISED, deleted=False
     )
     migration = SimpleNamespace(destination_uid=uid, destination_storage_id=destination_id)
+    migration.uid = uuid.uuid4()
 
     class Session:  # pylint: disable=too-few-public-methods
         """Return the matching reservation."""
@@ -237,9 +238,9 @@ async def test_terminal_failure_resolves_only_the_reserved_destination():
             return reservation
 
     await rclone_worker._resolve_failed_reservation(Session(), migration)
-    assert reservation.item_state == ItemState.DELETED
-    assert reservation.deleted is True
-    assert reservation.UID_deletion is not None
+    assert reservation.item_state == ItemState.IRRECONCILABLE
+    assert reservation.deleted is False
+    assert reservation.UID_deletion is None
 
     reservation = DataItem(
         UID=uid,
@@ -502,6 +503,7 @@ def test_real_rclone_container_retry_preserves_unregistered_files(
             dstFs=f"{destination_config['name']}:/stage",
         )
         assert staged.read_text(encoding="utf-8") == "old content"
+        staged = destination_root / "stage-retry" / "data"
         execution_id = str(uuid.uuid4())
         job_id, _ = _execute_rclone_copy(
             rclone,
@@ -511,7 +513,7 @@ def test_real_rclone_container_retry_preserves_unregistered_files(
             "/container",
             "/",
             f"{destination_config['name']}:/",
-            "/stage",
+            "/stage-retry",
             "/",
             "container",
             execution_id,
@@ -526,7 +528,7 @@ def test_real_rclone_container_retry_preserves_unregistered_files(
                 pytest.fail("Rclone container retry did not finish")
             time.sleep(0.05)
         assert staged.read_text(encoding="utf-8") == "new content"
-        assert (destination_root / "stage" / "unregistered.txt").read_text(
+        assert (destination_root / "stage-retry" / "unregistered.txt").read_text(
             encoding="utf-8"
         ) == "unregistered content"
         root_uid, child_uid, nested_uid = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
@@ -538,7 +540,7 @@ def test_real_rclone_container_retry_preserves_unregistered_files(
             empty_uid: DataItem(UID=empty_uid, uri="/container/empty", item_type="container"),
         }
         rclone_worker._verify_staging_tree(
-            rclone, destination_config, "/", "/stage", items, root_uid
+            rclone, destination_config, "/", "/stage-retry", items, root_uid
         )
         publication_execution_id = str(uuid.uuid4())
         publication_job_id, _ = _publish_staged(
@@ -546,7 +548,7 @@ def test_real_rclone_container_retry_preserves_unregistered_files(
             destination_config,
             "/",
             "/published",
-            "/stage",
+            "/stage-retry",
             "container",
             publication_execution_id,
         )
@@ -563,7 +565,8 @@ def test_real_rclone_container_retry_preserves_unregistered_files(
         assert (destination_root / "published" / "unregistered.txt").read_text(
             encoding="utf-8"
         ) == "unregistered content"
-        assert not (destination_root / "stage").exists()
+        assert not (destination_root / "stage-retry").exists()
+        assert (destination_root / "stage" / "data").read_text(encoding="utf-8") == "old content"
     finally:
         try:
             if original_config_path is not None:
@@ -693,6 +696,8 @@ def test_execute_rclone_copy_creates_remotes_and_submits_embedded_async_job():
             self.calls.append((method, parameters))
             if method == "operations/copyfile":
                 return {"jobid": 42}
+            if method == "operations/stat":
+                return {"item": None}
             return {}
 
     rclone = FakeRclone()
@@ -721,12 +726,13 @@ def test_execute_rclone_copy_creates_remotes_and_submits_embedded_async_job():
     assert [call[0] for call in rclone.calls] == [
         "config/create",
         "config/create",
+        "operations/stat",
         "operations/copyfile",
     ]
     assert rclone.calls[0][1] == source_config
     assert rclone.calls[1][1] == destination_config
-    assert rclone.calls[2][1]["_group"] == execution_id
-    assert rclone.calls[2][1]["_async"] is True
+    assert rclone.calls[3][1]["_group"] == execution_id
+    assert rclone.calls[3][1]["_async"] is True
     assert job_id == 42
     assert command.startswith("operations/copyfile")
 
@@ -736,7 +742,11 @@ def test_execute_copy_configures_s3_on_both_endpoints_without_mutating_config(it
     """S3 bucket options belong to backend parameters, not top-level RPC arguments."""
     rclone = mock.Mock()
     rclone.rpc.side_effect = lambda method, **_params: (
-        {"jobid": 42} if method in {"operations/copyfile", "sync/copy"} else {}
+        {"jobid": 42}
+        if method in {"operations/copyfile", "sync/copy"}
+        else {"item": None}
+        if method == "operations/stat"
+        else {}
     )
     source = {"name": "source", "type": "s3", "parameters": {"no_check_bucket": False}}
     destination = {"name": "destination", "type": "s3", "parameters": {"provider": "Other"}}
@@ -1434,8 +1444,8 @@ async def test_cleanup_keeps_unowned_destination_and_reserved_row():
 
 
 @pytest.mark.asyncio
-async def test_cleanup_removes_owned_staging_container_only(monkeypatch):
-    """Terminal failures purge the proven staging path, never the final destination."""
+async def test_cleanup_retains_owned_staging_container(monkeypatch):
+    """Terminal failures retain the stage and final destination for inspection."""
     destination_uid = uuid.uuid4()
     destination_path = "/destination/container"
     staging_path = rclone_worker._migration_stage_path(destination_path, destination_uid)
@@ -1478,15 +1488,9 @@ async def test_cleanup_removes_owned_staging_container_only(monkeypatch):
     monkeypatch.setattr(rclone_worker, "_load_destination_config", load_destination_config)
     await rclone_worker._cleanup_partial_destination(Session(), migration, Rclone())
 
-    assert [method for method, _ in calls] == [
-        "config/create",
-        "operations/stat",
-        "operations/purge",
-    ]
-    assert calls[1][1]["remote"] == f"archive{staging_path}"
-    assert calls[2][1]["remote"] == f"archive{staging_path}"
-    assert all(parameters.get("remote") != f"archive{destination_path}" for _, parameters in calls)
-    assert "staging_cleanup_required" not in migration.job_status
+    assert not calls
+    assert migration.job_status["staging_cleanup_required"] is True
+    assert migration.job_status["staging_cleanup_path"] == staging_path
 
 
 @pytest.mark.asyncio
@@ -1500,10 +1504,16 @@ async def test_legacy_job_fails_with_outbox_without_touching_payload(monkeypatch
         uid=None,
         destination_uid=uuid.uuid4(),
         destination_path="/existing",
+        destination_storage_id=uuid.uuid4(),
         job_status=None,
         complete=False,
     )
     events = []
+    destination = DataItem(
+        UID=migration.destination_uid,
+        storage_id=migration.destination_storage_id,
+        item_state=ItemState.CONSTRUCTING,
+    )
 
     class Session:
         """Provide the transaction and migration lookup used by legacy handling."""
@@ -1520,7 +1530,7 @@ async def test_legacy_job_fails_with_outbox_without_touching_payload(monkeypatch
 
         async def scalar(self, _statement):
             """Return the migration record."""
-            return migration
+            return migration if "FROM dlm.migration" in str(_statement) else destination
 
     async def record_event(**kwargs):
         events.append(kwargs)
@@ -1586,6 +1596,9 @@ async def test_expired_rclone_job_is_reconciled_and_emits_outbox_event(monkeypat
         host_id="worker-1",
         execution_id=uuid.uuid4(),
         job_status={"finished": False},
+        destination_uid=None,
+        destination_storage_id=None,
+        uid=None,
         complete=False,
     )
     events = []
@@ -1605,7 +1618,7 @@ async def test_expired_rclone_job_is_reconciled_and_emits_outbox_event(monkeypat
 
         async def scalar(self, _statement):
             """Return the selected migration."""
-            return migration
+            return migration if "FROM dlm.migration" in str(_statement) else None
 
     async def record_event(**kwargs):
         events.append(kwargs)
@@ -1620,7 +1633,7 @@ async def test_expired_rclone_job_is_reconciled_and_emits_outbox_event(monkeypat
     assert await _dispatch_migration(Session, 1, object(), "worker-1")
     assert migration.complete is False
     assert migration.job_status["reconciliation_required"] is True
-    assert "no longer knows job 27" in migration.job_status["error"]
+    assert "no proven source snapshot" in migration.job_status["error"]
     assert len(events) == 1
     assert events[0]["event_type"] == "dlm.migration.update"
 
@@ -1636,6 +1649,8 @@ async def test_removed_worker_jobs_are_quarantined_without_polling(owner_live, m
         job_id=27,
         execution_id=uuid.uuid4(),
         job_status={"finished": False},
+        destination_uid=None,
+        uid=None,
     )
     events = []
 
@@ -1655,6 +1670,10 @@ async def test_removed_worker_jobs_are_quarantined_without_polling(owner_live, m
         async def scalars(self, _statement):
             """Return the migration selected for owner-liveness checks."""
             return SimpleNamespace(all=lambda: [migration])
+
+        async def scalar(self, _statement):
+            """No reservation exists for this legacy owner."""
+            return None
 
     class Lease:
         """Report whether the previous worker still owns its lease."""
