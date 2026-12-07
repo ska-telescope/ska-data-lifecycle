@@ -422,9 +422,11 @@ async def _copy_data_item(  # noqa: C901  # pylint: disable=too-many-statements
     source_filter = (
         DataItem.UID == _parse_migration_uuid(uid, "uid")
         if uid
-        else DataItem.OID == _parse_migration_uuid(oid, "oid")
-        if oid
-        else DataItem.item_name == item_name
+        else (
+            DataItem.OID == _parse_migration_uuid(oid, "oid")
+            if oid
+            else DataItem.item_name == item_name
+        )
     )
     username = None
     user_info = decode_bearer(authorization)

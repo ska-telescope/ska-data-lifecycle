@@ -351,17 +351,21 @@ def test_publication_refuses_unsafe_preconditions(case):
         if method == "operations/stat"
         and not kwargs["remote"].endswith("staging")
         and case == "invalid_destination"
-        else {
-            "item": (
-                None
-                if kwargs["remote"].endswith("staging") and case == "missing_stage"
-                else {"Name": "existing"}
-                if kwargs["remote"].endswith("staging") or case == "existing"
-                else None
-            )
-        }
-        if method == "operations/stat"
-        else {}
+        else (
+            {
+                "item": (
+                    None
+                    if kwargs["remote"].endswith("staging") and case == "missing_stage"
+                    else (
+                        {"Name": "existing"}
+                        if kwargs["remote"].endswith("staging") or case == "existing"
+                        else None
+                    )
+                )
+            }
+            if method == "operations/stat"
+            else {}
+        )
     )
     with pytest.raises(ValueError):
         _publish_staged(
@@ -744,9 +748,7 @@ def test_execute_copy_configures_s3_on_both_endpoints_without_mutating_config(it
     rclone.rpc.side_effect = lambda method, **_params: (
         {"jobid": 42}
         if method in {"operations/copyfile", "sync/copy"}
-        else {"item": None}
-        if method == "operations/stat"
-        else {}
+        else {"item": None} if method == "operations/stat" else {}
     )
     source = {"name": "source", "type": "s3", "parameters": {"no_check_bucket": False}}
     destination = {"name": "destination", "type": "s3", "parameters": {"provider": "Other"}}

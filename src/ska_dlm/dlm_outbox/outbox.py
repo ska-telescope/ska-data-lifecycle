@@ -4,6 +4,7 @@ This module provides the lightweight database operations needed by the
 transactional outbox relay. The helper functions are intentionally small
 and designed to be called within an async SQLAlchemy transaction.
 """
+
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone

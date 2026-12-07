@@ -1,4 +1,5 @@
 """Unit tests for the DLM Tango device."""
+
 # inspiredby:
 # https://gitlab.com/ska-telescope/sdp/ska-sdp-mock-receptor-devices/-/blob/main/tests/integration/test_mock_mccs_station_beam.py
 
