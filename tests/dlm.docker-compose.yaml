@@ -39,6 +39,7 @@ services:
     environment:
       DLM_RCLONE_WORKER_DATABASE_URL: "postgresql+asyncpg://ska_dlm_admin:password@dlm_db:5432/ska_dlm_testing"
       DLM_RCLONE_WORKER_POLL_INTERVAL: "10"
+      DLM_RCLONE_WORKER_ID: "dlm-rclone-worker"
       DLM_RCLONE_SSH_KEY_PATH: "/run/dlm-rclone-ssh/id_rsa"
     volumes:
       - data:/dlm

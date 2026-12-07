@@ -37,6 +37,7 @@ from ska_dlm.dlm_outbox.outbox import add_outbox_event
 
 from ..embedded_rclone import Rclone, RcloneException, rclone_config_for_process
 from .dlm_migration_requests import _migration_to_dict, _storage_remote_path
+from .rclone_worker_constants import RCLONE_WORKER_APPLICATION_NAME
 
 logger = logging.getLogger(__name__)
 _BATCH_SIZE = 50
@@ -2369,6 +2370,7 @@ async def run_worker() -> None:
         _migration_database_url(),
         future=True,
         pool_pre_ping=True,
+        connect_args={"server_settings": {"application_name": RCLONE_WORKER_APPLICATION_NAME}},
     )
     session_factory = sessionmaker(
         bind=engine,

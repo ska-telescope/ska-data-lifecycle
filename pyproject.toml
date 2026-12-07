@@ -5,7 +5,7 @@ build-backend = "poetry.core.masonry.api"
 [tool.poetry]
 include = ["MANIFEST.skao.int"]
 name = "ska_data_lifecycle"
-version = "2.4.0"
+version = "2.5.1"
 description = "Services for managing the lifecycle of SKA data products"
 authors = [
     "Andreas Wicenec <andreas.wicenec@icrar.org>",
@@ -41,20 +41,15 @@ pyyaml = "^6.0.1"
 python-benedict = "^0.33.2"
 inflect = "^7.0.0"
 ipython = "^8.20.0"
-typer = "^0.12.5"
+typer = ">=0.12.5,<1.0"
 rich = "^13.0"
-fastapi = "^0.111.0"
+fastapi = ">=0.111.0,<1.0.0"
 overrides = "^7.7.0"
 docstring-parser = "^0.16"
-pyjwt = "2.9.0"
-msal = "1.31.0"
-ska-sdp-dataproduct-metadata = "^0.7.0"
+pyjwt = "^2.9"
+msal = ">=1.31.0,<2.0.0"
 locust = "^2.37.11"
-click = "<=8.1.7"
 aio-pika = "^9.6.2"
-pytest = "^8.4.2"
-pytest-asyncio = "^1.2.0"
-aiosqlite = "^0.22.1"
 numpy = [
     { version="~2.2.6", python="~3.10" },
     { version="~2.4.6", python="~3.11" },
@@ -62,6 +57,7 @@ numpy = [
 ]
 pytango = "^10.3.1" # 10.x supports numpy 2.x
 ska-control-model = ">=1.4.0"
+uvicorn = "*"
 
 [tool.poetry.group.test.dependencies]
 black = "^23.3.0"
@@ -69,6 +65,8 @@ flake8 = "^6.0.0"
 isort = "^5.12.0"
 pylint = "^3.2.6"
 pylint-junit = "^0.3.2"
+pytest = "^8.4.2"
+pytest-asyncio = "^1.2.0"
 pytest-cov = "^4.1.0"
 pytest-integration = "^0.2.3"
 pytest-mock = "^3.14.0"
@@ -81,6 +79,7 @@ kubernetes = "^29.0.0"
 docker = "^7.1.0"
 python-keycloak = "^4.2.0"
 requests-mock = "^1.12.1"
+aiosqlite = "^0.22.1"
 
 [tool.poetry.group.docs.dependencies]
 sphinx = "^7.3.7"
@@ -130,6 +129,7 @@ ignore = [
     "DOC201", "DAR201", # Missing "Returns" in Docstring
     "DOC301", "DAR301", # Missing "Yields" in Docstring
     "DOC401", "DAR401", # Missing "Exception" in Docstring
+    "DAR101", # Missing parameter(s) in Docstring
     "DAR402", # Excess exception(s) in Raises section
     "DOC501", "DAR501", # Missing "Raises" in Docstring
     "DOC502", # Raises section in docstring but no matching body

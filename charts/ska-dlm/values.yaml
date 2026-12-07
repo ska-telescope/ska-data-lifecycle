@@ -44,8 +44,8 @@ fullnameOverride: ""
 ingest:
   component: ingest
   subsystem: data-lifecycle-management
-  image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
-  version: e1a190c0
+  image: artefact.skao.int/ska-data-lifecycle
+  version: "2.5.1"
   imagePullPolicy: Always
   replicas: 1
   securityContext:
@@ -54,8 +54,8 @@ ingest:
 storage:
   component: storage
   subsystem: data-lifecycle-management
-  image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
-  version: e1a190c0
+  image: artefact.skao.int/ska-data-lifecycle
+  version: "2.5.1"
   imagePullPolicy: Always
   replicas: 1
   securityContext:
@@ -101,16 +101,16 @@ storage:
 migration:
   component: migration
   subsystem: data-lifecycle-management
-  image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
-  version: e1a190c0
+  image: artefact.skao.int/ska-data-lifecycle
+  version: "2.5.1"
   imagePullPolicy: Always
   replicas: 1
 
 request:
   component: request
   subsystem: data-lifecycle-management
-  image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
-  version: e1a190c0
+  image: artefact.skao.int/ska-data-lifecycle
+  version: "2.5.1"
   imagePullPolicy: Always
   replicas: 1
 
@@ -148,8 +148,8 @@ postgrest:
 heuristics:
   component: heuristics
   subsystem: data-lifecycle-management
-  image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
-  version: e1a190c0
+  image: artefact.skao.int/ska-data-lifecycle
+  version: "2.5.1"
   imagePullPolicy: Always
   replicas: 1
   securityContext:
@@ -247,8 +247,8 @@ outbox:
   enabled: true # true if rabbitmq enabled
   component: outbox
   subsystem: data-lifecycle-management
-  image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
-  version: e1a190c0
+  image: artefact.skao.int/ska-data-lifecycle
+  version: "2.5.1"
   imagePullPolicy: Always
   replicas: 1
   rabbitmq:
@@ -289,23 +289,33 @@ ska-tango-devices:
   devices:
     DLMMetrics:
       dlm/metrics/0: # match pattern '^[a-z0-9-]+/[a-z0-9-]+/[a-z0-9-.]+$'
+        polling_interval: 10000 # in milliseconds
         LoggingLevelDefault: 4 # 4=INFO, 5=DEBUG
   deviceServerTypes:
     DLMMetrics:
       metadata:
         component: tango
       image:
-        registry: registry.gitlab.com/ska-telescope/ska-data-lifecycle
+        registry: artefact.skao.int
         name: ska-data-lifecycle
-        tag: 2.4.0-dev.c07256191
+        tag: 2.5.1
         imagePullPolicy: IfNotPresent
       device_classes:
         - 'ska_dlm.dlm_tango.dlm_metrics_device.DLMMetrics'
       env:
-        DLM_IMAGE: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle:07256191
+        DLM_IMAGE: artefact.skao.int/ska-data-lifecycle:2.5.1
         DLM_SKIP_CONFIG: "true" # Temporary workaround while src/ska_dlm/config.yaml is being phased out
+        # TODO: Figure out how to derive service URL's from the Helm release name instead of hardcoding it.
+        DLM_POSTGREST_URL: "http://{{ .Release.Name }}-postgrest/" # Service port 80, forwarding to container port 3001
+        DLM_HEURISTICS_URL: "http://{{ .Release.Name }}-heuristics/" # TODO. No HTTP endpoint (yet)
+        DLM_STORAGE_URL: "http://{{ .Release.Name }}-storage/"
+        DLM_MIGRATION_URL: "http://{{ .Release.Name }}-migration/"
+        DLM_INGEST_URL: "http://{{ .Release.Name }}-ingest/"
+        DLM_REQUEST_URL: "http://{{ .Release.Name }}-request/"
+        DLM_RABBITMQ_URL: "http://{{ .Release.Name }}-rabbitmq:15672/" # exposes ports 5672 (AMQP) and 15672
+
       secrets:
-        ska-dlm-ska-dlm-postgrest-secret: # TODO (DMAN-324): figure out how to pass the PostgreSQL connection details without hard-coding
+        ska-dlm-ska-dlm-postgrest-secret: # TODO: can we pass the PostgreSQL connection details without hard-coding?
           PGHOST:
             key: PGHOST
           PGPORT:
