@@ -4,11 +4,7 @@ RUN go mod download github.com/rclone/rclone@v${RCLONE_VERSION} \
     && cd /go/pkg/mod/github.com/rclone/rclone@v${RCLONE_VERSION} \
     && go build --buildmode=c-shared -o /usr/local/lib/librclone.so ./librclone
 
-FROM artefact.skao.int/ska-build-python-ubuntu24:1.1.5
-
-RUN apt-get update && apt-get install -y rclone iputils-ping
-COPY --from=librclone /usr/local/lib/librclone.so /usr/local/lib/librclone.so
-ENV DLM_RCLONE_LIBRARY_PATH=/usr/local/lib/librclone.so
+FROM artefact.skao.int/ska-build-python-ubuntu24:1.1.6 AS buildenv
 
 ARG POETRY_VERSION=2.5.1
 
@@ -26,10 +22,12 @@ WORKDIR /app
 COPY pyproject.toml poetry.lock ./
 RUN poetry config virtualenvs.in-project true \
     && poetry env use python3.12 \
-    && poetry install --only main,test --no-root
+    && poetry install --only main,test --no-root \
+    && poetry run python -m pip install --no-cache-dir --upgrade pip setuptools==84.2.1
 
 COPY ./ ./
 RUN poetry install --only main,test
+RUN rm -f /app/.venv/lib/python3.12/site-packages/pip/_vendor/bom.cdx.json
 
 ARG DO_AUTH
 ENV DO_AUTH=${DO_AUTH}
@@ -37,5 +35,22 @@ ENV DO_AUTH=${DO_AUTH}
 ENV PATH="/app/.venv/bin:${PATH}"
 
 COPY ./tests/volumes/config-dockercompose.yaml /root/.dlm/config.yaml
+
+FROM artefact.skao.int/ska-python-ubuntu24:1.1.6 AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends rclone iputils-ping \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /data
+
+COPY --from=librclone /usr/local/lib/librclone.so /usr/local/lib/librclone.so
+COPY --from=buildenv /app /app
+COPY --from=buildenv /root/.dlm/config.yaml /root/.dlm/config.yaml
+ENV DLM_RCLONE_LIBRARY_PATH=/usr/local/lib/librclone.so
+ENV PATH="/app/.venv/bin:${PATH}"
+WORKDIR /app
+
+ARG DO_AUTH
+ENV DO_AUTH=${DO_AUTH}
 
 ENTRYPOINT ["sh", "-c", "exec pytest --env docker --auth \"$DO_AUTH\""]

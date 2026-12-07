@@ -4,7 +4,7 @@ RUN go mod download github.com/rclone/rclone@v${RCLONE_VERSION} \
     && cd /go/pkg/mod/github.com/rclone/rclone@v${RCLONE_VERSION} \
     && go build --buildmode=c-shared -o /usr/local/lib/librclone.so ./librclone
 
-FROM artefact.skao.int/ska-build-python-ubuntu24:1.1.5 AS buildenv
+FROM artefact.skao.int/ska-build-python-ubuntu24:1.1.6 AS buildenv
 
 WORKDIR /app
 
@@ -12,13 +12,15 @@ WORKDIR /app
 COPY pyproject.toml poetry.lock ./
 RUN poetry config virtualenvs.in-project true \
     && poetry env use python3.12 \
-    && poetry install --only main --no-root
+    && poetry install --only main --no-root \
+    && poetry run python -m pip install --no-cache-dir --upgrade pip setuptools==84.2.1
 
 COPY ./ ./
 RUN . .venv/bin/activate \
     && pip install --no-deps .
+RUN rm -f /app/.venv/lib/python3.12/site-packages/pip/_vendor/bom.cdx.json
 
-FROM artefact.skao.int/ska-python-ubuntu24:1.1.5 AS runtime
+FROM artefact.skao.int/ska-python-ubuntu24:1.1.6 AS runtime
 
 RUN apt-get update && apt-get install -y rclone
 
