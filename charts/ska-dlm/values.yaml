@@ -296,14 +296,14 @@ ska-tango-devices:
       metadata:
         component: tango
       image:
-        registry: artefact.skao.int
+        registry: registry.gitlab.com/ska-telescope/ska-data-lifecycle
         name: ska-data-lifecycle
-        tag: 2.5.1
+        tag: 2.5.1-dev.c12fd4d8c
         imagePullPolicy: IfNotPresent
       device_classes:
         - 'ska_dlm.dlm_tango.dlm_metrics_device.DLMMetrics'
       env:
-        DLM_IMAGE: artefact.skao.int/ska-data-lifecycle:2.5.1
+        DLM_IMAGE: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle:12fd4d8c
         DLM_SKIP_CONFIG: "true" # Temporary workaround while src/ska_dlm/config.yaml is being phased out
         # TODO: Figure out how to derive service URL's from the Helm release name instead of hardcoding it.
         DLM_POSTGREST_URL: "http://{{ .Release.Name }}-postgrest/" # Service port 80, forwarding to container port 3001
