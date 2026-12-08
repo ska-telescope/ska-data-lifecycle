@@ -39,7 +39,7 @@ services:
         STORAGE_CLIENT: "http://dlm_storage"
         MIGRATION_CLIENT: "http://dlm_migration"
     healthcheck:
-        test: curl --fail http://localhost:8000/heartbeat || exit 1
+        test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/heartbeat', timeout=5)"]
         interval: 5s
         timeout: 5s
         retries: 5

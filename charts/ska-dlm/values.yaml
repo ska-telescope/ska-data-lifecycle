@@ -96,7 +96,7 @@ storage:
         name: local
         type: alias
         parameters:
-          remote: "/data"
+          remote: "/dlm"
 
 migration:
   component: migration
