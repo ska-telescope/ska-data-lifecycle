@@ -44,8 +44,8 @@ fullnameOverride: ""
 ingest:
   component: ingest
   subsystem: data-lifecycle-management
-  image: artefact.skao.int/ska-data-lifecycle
-  version: "2.5.1"
+  image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
+  version: "12fd4d8c"
   imagePullPolicy: Always
   replicas: 1
   securityContext:
@@ -54,8 +54,8 @@ ingest:
 storage:
   component: storage
   subsystem: data-lifecycle-management
-  image: artefact.skao.int/ska-data-lifecycle
-  version: "2.5.1"
+  image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
+  version: "12fd4d8c"
   imagePullPolicy: Always
   replicas: 1
   securityContext:
@@ -101,16 +101,16 @@ storage:
 migration:
   component: migration
   subsystem: data-lifecycle-management
-  image: artefact.skao.int/ska-data-lifecycle
-  version: "2.5.1"
+  image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
+  version: "12fd4d8c"
   imagePullPolicy: Always
   replicas: 1
 
 request:
   component: request
   subsystem: data-lifecycle-management
-  image: artefact.skao.int/ska-data-lifecycle
-  version: "2.5.1"
+  image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
+  version: "12fd4d8c"
   imagePullPolicy: Always
   replicas: 1
 
@@ -148,8 +148,8 @@ postgrest:
 heuristics:
   component: heuristics
   subsystem: data-lifecycle-management
-  image: artefact.skao.int/ska-data-lifecycle
-  version: "2.5.1"
+  image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
+  version: "12fd4d8c"
   imagePullPolicy: Always
   replicas: 1
   securityContext:
@@ -213,7 +213,7 @@ rcloneWorker:
   component: rclone-worker
   subsystem: data-lifecycle-management
   image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
-  version: e1a190c0
+  version: "12fd4d8c"
   imagePullPolicy: Always
   replicas: 1
   pollInterval: 10
@@ -247,8 +247,8 @@ outbox:
   enabled: true # true if rabbitmq enabled
   component: outbox
   subsystem: data-lifecycle-management
-  image: artefact.skao.int/ska-data-lifecycle
-  version: "2.5.1"
+  image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
+  version: "12fd4d8c"
   imagePullPolicy: Always
   replicas: 1
   rabbitmq:
@@ -262,7 +262,7 @@ gateway:
   component: gateway
   subsystem: data-lifecycle-management
   image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle-test-gateway
-  version: e1a190c0
+  version: "12fd4d8c"
   imagePullPolicy: Always
   replicas: 1
   secret:
@@ -273,7 +273,7 @@ keycloak:
   component: keycloak
   subsystem: data-lifecycle-management
   image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle-test-keycloak
-  version: e1a190c0
+  version: "12fd4d8c"
   imagePullPolicy: Always
   replicas: 1
   use_https: true
