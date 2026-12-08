@@ -366,6 +366,25 @@ def test_table_names():
 
 @pytest.mark.integration_test
 @pytest.mark.asyncio
+async def test_data_item_json_none_is_stored_as_sql_null(session):
+    """Persist unset item tags and ACL as SQL NULL rather than JSON null."""
+    item = DataItem(UID=uuid.uuid4(), item_tags=None, ACL=None)
+    session.add(item)
+    await session.flush()
+
+    result = await session.execute(
+        select(
+            DataItem.item_tags.is_(None),
+            DataItem.ACL.is_(None),
+            func.json_typeof(DataItem.item_tags),
+            func.json_typeof(DataItem.ACL),
+        ).where(DataItem.UID == item.UID)
+    )
+    assert result.one() == (True, True, None, None)
+
+
+@pytest.mark.integration_test
+@pytest.mark.asyncio
 async def test_migration_source_must_be_ready_and_not_deleted(engine):
     """Only non-deleted READY data items pass the migration source query."""
     factory = sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
