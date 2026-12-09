@@ -292,7 +292,9 @@ class DataItem(Base):
     compression_method = Column(String, nullable=True)
     parents = Column(UUID(as_uuid=True), nullable=True)
     children = Column(UUID(as_uuid=True), nullable=True)
-    item_metadata = Column("metadata", JSONB, nullable=True)  # SQL column name is metadata
+    item_metadata = Column(
+        "metadata", JSONB(none_as_null=True), nullable=True
+    )  # SQL column name is metadata
 
     storage = relationship("Storage", back_populates="data_items")
 
@@ -365,13 +367,13 @@ class Migration(Base):
     )
     user = Column(String, nullable=False, default="SKA")
     group = Column(String, nullable=False, default="SKA")
-    job_status = Column(JSONB, nullable=True)
-    job_stats = Column(JSONB, nullable=True)
+    job_status = Column(JSONB(none_as_null=True), nullable=True)
+    job_stats = Column(JSONB(none_as_null=True), nullable=True)
     complete = Column(Boolean, default=False)
     date = Column(DateTime(timezone=False), nullable=False, server_default=func.now())
     completion_date = Column(DateTime(timezone=False), nullable=True)
     command = Column(String, nullable=True)
-    migration_metadata = Column("metadata", JSONB, nullable=True)
+    migration_metadata = Column("metadata", JSONB(none_as_null=True), nullable=True)
     origin = Column(String, nullable=True)
 
     source_storage = relationship("Storage", foreign_keys=[source_storage_id])

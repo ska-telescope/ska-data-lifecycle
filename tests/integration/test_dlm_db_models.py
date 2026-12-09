@@ -510,8 +510,8 @@ def test_table_names():
 @pytest.mark.integration_test
 @pytest.mark.asyncio
 async def test_data_item_json_none_is_stored_as_sql_null(session):
-    """Persist unset item tags and ACL as SQL NULL rather than JSON null."""
-    item = DataItem(UID=uuid.uuid4(), item_tags=None, ACL=None)
+    """Persist unset nullable data-item JSONB columns as SQL NULL."""
+    item = DataItem(UID=uuid.uuid4(), item_tags=None, ACL=None, item_metadata=None)
     session.add(item)
     await session.flush()
 
@@ -519,11 +519,30 @@ async def test_data_item_json_none_is_stored_as_sql_null(session):
         select(
             DataItem.item_tags.is_(None),
             DataItem.ACL.is_(None),
-            func.json_typeof(DataItem.item_tags),
-            func.json_typeof(DataItem.ACL),
+            DataItem.item_metadata.is_(None),
         ).where(DataItem.UID == item.UID)
     )
-    assert result.one() == (True, True, None, None)
+    assert result.one() == (True, True, True)
+
+
+@pytest.mark.integration_test
+@pytest.mark.asyncio
+async def test_migration_json_none_is_stored_as_sql_null(session, constructing_migration):
+    """Persist unset migration JSONB columns as SQL NULL rather than JSON null."""
+    _, _, migration = constructing_migration
+    migration.job_status = None
+    migration.job_stats = None
+    migration.migration_metadata = None
+    await session.flush()
+
+    result = await session.execute(
+        select(
+            Migration.job_status.is_(None),
+            Migration.job_stats.is_(None),
+            Migration.migration_metadata.is_(None),
+        ).where(Migration.migration_id == migration.migration_id)
+    )
+    assert result.one() == (True, True, True)
 
 
 @pytest.mark.integration_test
