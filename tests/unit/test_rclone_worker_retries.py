@@ -158,7 +158,9 @@ async def test_remote_retry_isolates_staging_path(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_remote_retry_validation_failure_reconciles_retained_stage(monkeypatch):
+async def test_remote_retry_validation_failure_reconciles_retained_stage(
+    monkeypatch,
+):  # pylint: disable=too-many-locals
     """A retry that discovers source changes retains staging and emits reconciliation."""
     source_uid = uuid.uuid4()
     staging_path = "/destination/file.stage"

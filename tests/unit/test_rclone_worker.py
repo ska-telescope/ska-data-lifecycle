@@ -935,9 +935,7 @@ async def test_copy_api_redacts_unexpected_error_but_logs_diagnostic(monkeypatch
     async def fail_copy(**_kwargs):
         raise RuntimeError("SQL parameters contain private-item-value")
 
-    monkeypatch.setattr(
-        dlm_migration_requests, "_open_migration_session", lambda: SessionContext()
-    )
+    monkeypatch.setattr(dlm_migration_requests, "_open_migration_session", SessionContext)
     monkeypatch.setattr(dlm_migration_requests, "_copy_data_item", fail_copy)
 
     with caplog.at_level(logging.ERROR):
@@ -1882,7 +1880,7 @@ async def test_worker_liveness_probe_uses_transaction_scoped_advisory_lock(lock_
             self.statement = str(statement)
             return lock_acquired
 
-    class Engine:
+    class Engine:  # pylint: disable=too-few-public-methods
         """Return the fake connection used by the probe."""
 
         def __init__(self):
