@@ -13,7 +13,7 @@ ARG Q3C_VERSION=v2.0.6
 ARG PGSPHERE_VERSION=1.5.2
 
 RUN apk upgrade --no-cache \
-    && apk add --no-cache --virtual .build-deps bison build-base git pkgconf \
+    && apk add --no-cache --virtual .build-deps bison build-base flex git pkgconf \
     && git clone --depth 1 --branch "${Q3C_VERSION}" https://github.com/segasai/q3c.git /tmp/q3c \
     && make -C /tmp/q3c with_llvm=no install \
     && git clone --depth 1 --branch "${PGSPHERE_VERSION}" https://github.com/postgrespro/pgsphere.git /tmp/pgsphere \
