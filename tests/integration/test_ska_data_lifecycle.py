@@ -373,7 +373,9 @@ def test_copy_failed(env: DlmTestClient):
 
     migration_record = __get_migration(copy_item_record)
 
-    data_item_record = env.data_item_requests.query_data_item(uid=copy_item_record["uid"])
+    data_item_record = env.data_item_requests.query_data_item(
+        uid=migration_record[0]["destination_uid"]
+    )
     assert len(data_item_record) == 1
     assert data_item_record[0]["item_state"] == "IRRECONCILABLE"
     assert data_item_record[0]["deleted"] is False

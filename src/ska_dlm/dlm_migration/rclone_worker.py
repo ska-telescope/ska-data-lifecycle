@@ -482,7 +482,9 @@ def _poll_rclone_job(
         stats = rclone.rpc("core/stats", group=execution_id)
     except RcloneException:
         logger.exception("Unable to retrieve Rclone statistics for job %s", job_id)
-        raise
+        if not status["success"]:
+            raise
+        stats = None
     return status, stats
 
 
@@ -1544,6 +1546,12 @@ async def _reconcile_orphaned_migrations(
                     Migration.job_status["reconciliation_required"].as_boolean().is_(True),
                 ),
                 or_(Migration.job_id.is_not(None), Migration.execution_id.is_not(None)),
+                ~select(DataItem.UID)
+                .where(
+                    DataItem.UID == Migration.destination_uid,
+                    DataItem.item_state == ItemState.IRRECONCILABLE,
+                )
+                .exists(),
             )
             owner_ids = (
                 await session.scalars(

@@ -898,6 +898,64 @@ def test_poll_rclone_job_reads_status_and_grouped_stats(status, expected_calls, 
         assert rclone.calls[1][1] == {"group": execution_id}
 
 
+@pytest.mark.parametrize("success", [True, False])
+def test_poll_rclone_job_handles_unavailable_stats(success):
+    """Keep a successful status, but do not classify a failure without stats."""
+    status = {"finished": True, "success": success}
+
+    class FakeRclone:  # pylint: disable=too-few-public-methods
+        """Return a finished job whose stats are unavailable."""
+
+        def rpc(self, method, **_parameters):
+            """Return status or raise for statistics."""
+            if method == "job/status":
+                return status
+            raise embedded_rclone.RcloneException({"error": "stats unavailable"}, 503)
+
+    if success:
+        assert _poll_rclone_job(FakeRclone(), 42, "execution") == (status, None)
+    else:
+        with pytest.raises(embedded_rclone.RcloneException, match="stats unavailable"):
+            _poll_rclone_job(FakeRclone(), 42, "execution")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("success", [True, False])
+async def test_dispatch_with_unavailable_stats_preserves_job_outcome(success):
+    """Successful jobs advance to publication; failed jobs remain pending."""
+    migration = SimpleNamespace(
+        job_id=42,
+        execution_id=uuid.uuid4(),
+        job_status={"finished": False, "_dlm_worker": {"retry_enabled": True}},
+        job_stats=None,
+    )
+
+    class FakeRclone:  # pylint: disable=too-few-public-methods
+        """Return a completed status but fail the grouped statistics call."""
+
+        def rpc(self, method, **_parameters):
+            """Return status or raise for statistics."""
+            if method == "job/status":
+                return {"finished": True, "success": success}
+            raise embedded_rclone.RcloneException({"error": "stats unavailable"}, 503)
+
+    processed = await rclone_worker._dispatch_active_job(
+        None, migration, FakeRclone(), "worker-1", 1
+    )
+
+    assert processed is success
+    assert migration.job_stats is None
+    if success:
+        assert migration.job_status["finished"] is True
+        assert migration.job_status["success"] is True
+        assert migration.job_status["_dlm_worker"]["publication_pending"] is True
+    else:
+        assert migration.job_status == {
+            "finished": False,
+            "_dlm_worker": {"retry_enabled": True},
+        }
+
+
 @pytest.mark.asyncio
 async def test_copy_rejects_item_with_active_migration_under_for_update_lock():
     # pylint: disable=protected-access

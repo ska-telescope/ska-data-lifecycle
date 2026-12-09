@@ -160,3 +160,85 @@ def test_embedded_rclone_allows_concurrent_calls_and_waits_before_finalize(monke
         closer.result(timeout=5)
 
     assert calls == ["finalize"]
+
+
+@pytest.mark.parametrize("finalize_fails", [False, True])
+# pylint: disable-next=too-many-locals
+def test_concurrent_close_finalizes_only_once(monkeypatch, finalize_fails):
+    """A second closer waits for the owner, including when finalization fails."""
+    rpc_entered = Event()
+    release_rpc = Event()
+    first_waiting = Event()
+    second_waiting = Event()
+    calls = []
+
+    class FakeFunction:  # pylint: disable=too-few-public-methods
+        """Callable with the attributes ctypes uses for function signatures."""
+
+        def __init__(self, callback):
+            self.callback = callback
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *args):
+            return self.callback(*args)
+
+    class FakeLibrary:  # pylint: disable=invalid-name,protected-access
+        """Hold an RPC open and record finalization."""
+
+        def __init__(self):
+            self.buffer = ctypes.create_string_buffer(b'{"ok":true}')
+            self.RcloneRPC = FakeFunction(self.rpc)
+            self.RcloneFreeString = FakeFunction(lambda _value: None)
+            self.RcloneInitialize = FakeFunction(lambda: None)
+            self.RcloneFinalize = FakeFunction(self.finalize)
+
+        def rpc(self, _method, _parameters):
+            """Wait until both close callers are blocked."""
+            rpc_entered.set()
+            assert release_rpc.wait(5)
+            response = embedded_rclone._RcloneRPCResult()
+            setattr(response, "Output", ctypes.cast(self.buffer, embedded_rclone._RcloneRPCString))
+            setattr(response, "Status", 200)
+            return response
+
+        def finalize(self):
+            """Optionally fail after recording the finalization attempt."""
+            calls.append("finalize")
+            if finalize_fails:
+                raise RuntimeError("finalize failed")
+
+    monkeypatch.setattr(embedded_rclone, "CDLL", lambda _path: FakeLibrary())
+    rclone = embedded_rclone.Rclone("unused")
+    condition = rclone._rpc_condition  # pylint: disable=protected-access
+    original_wait = condition.wait
+    waiters = []
+
+    def tracked_wait(*args, **kwargs):
+        waiters.append(True)
+        (first_waiting if len(waiters) == 1 else second_waiting).set()
+        return original_wait(*args, **kwargs)
+
+    monkeypatch.setattr(condition, "wait", tracked_wait)
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        rpc = executor.submit(rclone.rpc, "rc/noop")
+        try:
+            assert rpc_entered.wait(5)
+            first = executor.submit(rclone.close)
+            assert first_waiting.wait(5)
+            second = executor.submit(rclone.close)
+            assert second_waiting.wait(5)
+            with pytest.raises(RuntimeError, match="finalized"):
+                rclone.rpc("rc/rejected")
+        finally:
+            release_rpc.set()
+        assert rpc.result(timeout=5) == {"ok": True}
+        if finalize_fails:
+            with pytest.raises(RuntimeError, match="finalize failed"):
+                first.result(timeout=5)
+        else:
+            first.result(timeout=5)
+        second.result(timeout=5)
+
+    rclone.close()
+    assert calls == ["finalize"]

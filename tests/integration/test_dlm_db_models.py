@@ -181,6 +181,149 @@ async def test_replacement_generation_recovers_only_after_owner_lease_release(en
 
 @pytest.mark.integration_test
 @pytest.mark.asyncio
+# pylint: disable-next=too-many-locals,too-many-statements
+async def test_orphan_recovery_batch_skips_quarantined_reservations(engine, monkeypatch):
+    """Old quarantines do not starve newer jobs or hide missing reservations."""
+    factory = sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+    vanished_lease = await rclone_worker._WorkerLease.acquire(engine, f"vanished-{uuid.uuid4()}")
+    live_lease = None
+    live_owner = ""
+    worker_id = f"replacement-{uuid.uuid4()}"
+    migration_ids = []
+    storage_id = location_id = None
+
+    class Lease:
+        """Simulate a vanished owner while real leases isolate the test rows."""
+
+        async def owner_is_live(self, owner_id):
+            """Identify the live test owner."""
+            return owner_id == live_owner
+
+        async def ensure_active(self):
+            """Keep the replacement lease active."""
+
+    async def ignore_event(*_args):
+        pass
+
+    monkeypatch.setattr(rclone_worker, "_emit_migration_update", ignore_event)
+    try:
+        live_lease = await rclone_worker._WorkerLease.acquire(engine, f"live-{uuid.uuid4()}")
+        vanished_owner = vanished_lease.owner_id
+        live_owner = live_lease.owner_id
+        async with factory() as db_session:
+            async with db_session.begin():
+                source, destination, recoverable = await _create_constructing_migration(db_session)
+                storage_id = source.storage_id
+                location_id = (await db_session.get(Storage, storage_id)).location_id
+                recoverable.host_id = vanished_owner
+                recoverable.date = datetime(2001, 1, 1)
+                recoverable_id = recoverable.migration_id
+                recoverable_uid = destination.UID
+
+                for index in range(rclone_worker._BATCH_SIZE):
+                    quarantined = DataItem(
+                        UID=uuid.uuid4(),
+                        storage_id=storage_id,
+                        item_state=ItemState.IRRECONCILABLE,
+                        uri=f"/quarantined-{index}",
+                    )
+                    db_session.add(quarantined)
+                    db_session.add(
+                        Migration(
+                            uid=source.UID,
+                            destination_uid=quarantined.UID,
+                            source_storage_id=storage_id,
+                            destination_storage_id=storage_id,
+                            host_id=vanished_owner,
+                            execution_id=uuid.uuid4(),
+                            job_id=17,
+                            complete=False,
+                            job_status={"finished": False},
+                            date=datetime(2000, 1, 1),
+                        )
+                    )
+                missing = [
+                    Migration(
+                        uid=source.UID,
+                        destination_uid=missing_uid,
+                        source_storage_id=storage_id,
+                        destination_storage_id=storage_id,
+                        host_id=vanished_owner,
+                        execution_id=uuid.uuid4(),
+                        job_id=17,
+                        complete=False,
+                        job_status={"finished": False, "_dlm_worker": {"snapshot_ready": True}},
+                        date=datetime(2002, 1, 1),
+                    )
+                    for missing_uid in (None, uuid.uuid4())
+                ]
+                live = Migration(
+                    uid=source.UID,
+                    destination_uid=recoverable_uid,
+                    source_storage_id=storage_id,
+                    destination_storage_id=storage_id,
+                    host_id=live_owner,
+                    execution_id=uuid.uuid4(),
+                    job_id=17,
+                    complete=False,
+                    job_status={"finished": False},
+                )
+                db_session.add_all([*missing, live])
+                await db_session.flush()
+                missing_ids = [item.migration_id for item in missing]
+                live_id = live.migration_id
+                migration_ids = list(
+                    (
+                        await db_session.scalars(
+                            select(Migration.migration_id).where(
+                                Migration.source_storage_id == storage_id
+                            )
+                        )
+                    ).all()
+                )
+
+        assert await rclone_worker._reconcile_orphaned_migrations(factory, Lease(), worker_id) == 3
+        async with factory() as db_session:
+            recovered = await db_session.get(Migration, recoverable_id)
+            assert recovered.host_id == worker_id
+            assert recovered.job_id is None
+            assert recovered.execution_id is None
+            assert (await db_session.get(DataItem, recoverable_uid)).item_state == (
+                ItemState.CONSTRUCTING
+            )
+            for migration_id in missing_ids:
+                migration = await db_session.get(Migration, migration_id)
+                assert migration.host_id == worker_id
+                assert migration.job_status["reconciliation_required"] is True
+                assert "no proven destination" in migration.job_status["error"]
+            live = await db_session.get(Migration, live_id)
+            assert live.host_id == live_owner
+            assert live.job_id == 17
+    finally:
+        try:
+            if storage_id is not None:
+                async with factory() as db_session:
+                    async with db_session.begin():
+                        await db_session.execute(
+                            delete(Migration).where(Migration.migration_id.in_(migration_ids))
+                        )
+                        await db_session.execute(
+                            delete(DataItem).where(DataItem.storage_id == storage_id)
+                        )
+                        await db_session.execute(
+                            delete(Storage).where(Storage.storage_id == storage_id)
+                        )
+                        await db_session.execute(
+                            delete(Location).where(Location.location_id == location_id)
+                        )
+        finally:
+            await vanished_lease.close()
+            if live_lease is not None:
+                await live_lease.close()
+
+
+@pytest.mark.integration_test
+@pytest.mark.asyncio
 @pytest.mark.parametrize("quarantined", [False, True])
 async def test_state_backfill_preserves_historical_deletion(
     session, constructing_migration, quarantined

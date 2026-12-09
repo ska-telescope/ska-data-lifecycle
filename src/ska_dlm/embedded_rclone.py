@@ -92,6 +92,10 @@ class Rclone:
     def close(self) -> None:
         """Finalize librclone once."""
         with self._rpc_condition:
+            if self._closing:
+                while self._closing:
+                    self._rpc_condition.wait()
+                return
             if self._library is not None:
                 self._closing = True
                 while self._active_calls:
