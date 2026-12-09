@@ -389,7 +389,10 @@ async def copy_data_item(  # noqa: C901
         logger.exception("Unexpected error while copying a data item")
         raise HTTPException(
             status_code=500,
-            detail={"exec": type(exc).__name__, "message": str(exc)},
+            detail={
+                "exec": "InternalServerError",
+                "message": "An unexpected error occurred while copying the data item",
+            },
         ) from exc
 
 

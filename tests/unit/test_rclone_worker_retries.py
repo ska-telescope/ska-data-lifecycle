@@ -158,6 +158,74 @@ async def test_remote_retry_isolates_staging_path(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_remote_retry_validation_failure_reconciles_retained_stage(monkeypatch):
+    """A retry that discovers source changes retains staging and emits reconciliation."""
+    source_uid = uuid.uuid4()
+    staging_path = "/destination/file.stage"
+    abandoned_path = "/destination/file.stage-old"
+    worker_state = {
+        "staging_path": staging_path,
+        "abandoned_staging_paths": [abandoned_path],
+        "source_fingerprint": "old-source",
+        "retry_enabled": True,
+    }
+    migration = SimpleNamespace(
+        migration_id=1,
+        uid=source_uid,
+        source_storage_id=uuid.uuid4(),
+        destination_storage_id=uuid.uuid4(),
+        destination_path="/destination/file",
+        destination_uid=uuid.uuid4(),
+        job_id=27,
+        execution_id=uuid.uuid4(),
+        job_status={"_dlm_worker": worker_state},
+    )
+    source = DataItem(UID=source_uid, uri="/source/file", item_type="file")
+    reconciliations = []
+
+    class Session:  # pylint: disable=too-few-public-methods
+        """Return the source item used by retry validation."""
+
+        async def scalar(self, _statement):
+            """Load the selected source item."""
+            return source
+
+    config = SimpleNamespace(config={"name": "remote", "type": "sftp", "parameters": {}})
+    storage = SimpleNamespace(root_directory="/")
+
+    async def load_context(_session, _migration):
+        return (None, config, storage, config)
+
+    async def changed_source(_session, _migration):
+        raise ValueError("source tree changed")
+
+    async def lock_source(_session, _migration):
+        return source
+
+    async def reconcile(_session, _migration, status, error):
+        reconciliations.append((status, error))
+
+    monkeypatch.setattr(rclone_worker, "_load_copy_context", load_context)
+    monkeypatch.setattr(rclone_worker, "_lock_source_item", lock_source)
+    monkeypatch.setattr(rclone_worker, "_remote_retry_enabled", lambda *_args: True)
+    monkeypatch.setattr(rclone_worker, "_owned_staging_path", lambda *_args: staging_path)
+    monkeypatch.setattr(rclone_worker, "_validated_source_snapshot", changed_source)
+    monkeypatch.setattr(rclone_worker, "_require_reconciliation", reconcile)
+
+    submission = await rclone_worker._prepare_remote_retry(
+        Session(), migration, object(), "worker-1", worker_state
+    )
+
+    assert submission is None
+    assert migration.job_id is None
+    assert len(reconciliations) == 1
+    status, error = reconciliations[0]
+    assert status["_dlm_worker"]["staging_path"] == staging_path
+    assert status["_dlm_worker"]["abandoned_staging_paths"] == [abandoned_path]
+    assert "source tree changed" in error
+
+
+@pytest.mark.asyncio
 async def test_s3_failure_stops_after_five_copy_attempts(monkeypatch):
     """A permanently failing S3 copy must eventually finish rather than retry forever."""
     worker_state = {"s3_retry_enabled": True, "retry_count": 4}

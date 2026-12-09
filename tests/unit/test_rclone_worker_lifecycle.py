@@ -642,6 +642,52 @@ async def test_persisted_invalid_paths_never_start_copy(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("retained_stage", [True, False])
+async def test_queued_configuration_failure_preserves_retained_stage(monkeypatch, retained_stage):
+    """Missing configuration reconciles retained stages but finishes a never-started copy."""
+    worker_state = (
+        {"staging_path": "/destination/file.stage", "abandoned_staging_paths": ["/old.stage"]}
+        if retained_stage
+        else {}
+    )
+    migration = SimpleNamespace(job_status={"_dlm_worker": worker_state})
+    source = DataItem(uri="/source/file", item_type="file")
+    reconciliations = []
+    finished = []
+
+    async def load_source(*_args):
+        return source
+
+    async def missing_configuration(*_args):
+        raise ValueError("configuration disappeared")
+
+    async def reconcile(_session, _migration, status, error):
+        reconciliations.append((status, error))
+
+    async def finish(_session, _migration, _rclone, status, _stats, *, success):
+        finished.append((status, success))
+
+    monkeypatch.setattr(rclone_worker, "_queued_source_item", load_source)
+    monkeypatch.setattr(rclone_worker, "_load_copy_context", missing_configuration)
+    monkeypatch.setattr(rclone_worker, "_require_reconciliation", reconcile)
+    monkeypatch.setattr(rclone_worker, "_finish_migration", finish)
+
+    result = await rclone_worker._dispatch_queued_migration(
+        object(), migration, object(), "worker"
+    )
+
+    assert result is None
+    assert bool(reconciliations) is retained_stage
+    assert bool(finished) is not retained_stage
+    if retained_stage:
+        status, error = reconciliations[0]
+        assert status["_dlm_worker"] == worker_state
+        assert "configuration disappeared" in error
+    else:
+        assert finished[0][1] is False
+
+
+@pytest.mark.asyncio
 async def test_uncertain_submission_keeps_claim_without_failing_job(monkeypatch):
     """A lost submission response must not make a possibly running job retryable."""
     source_uid = uuid.uuid4()

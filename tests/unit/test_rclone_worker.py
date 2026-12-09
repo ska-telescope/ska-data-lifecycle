@@ -4,6 +4,7 @@
 
 # pylint: disable=protected-access
 
+import logging
 import os
 import time
 import uuid
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import text
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -918,6 +920,42 @@ async def test_copy_rejects_item_with_active_migration_under_for_update_lock():
 
 
 @pytest.mark.asyncio
+async def test_copy_api_redacts_unexpected_error_but_logs_diagnostic(monkeypatch, caplog):
+    """Unexpected copy failures retain server diagnostics without exposing details to callers."""
+
+    class SessionContext:
+        """Provide the session context used by the API route."""
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+    async def fail_copy(**_kwargs):
+        raise RuntimeError("SQL parameters contain private-item-value")
+
+    monkeypatch.setattr(
+        dlm_migration_requests, "_open_migration_session", lambda: SessionContext()
+    )
+    monkeypatch.setattr(dlm_migration_requests, "_copy_data_item", fail_copy)
+
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(HTTPException) as exc_info:
+            await dlm_migration_requests.copy_data_item(
+                uid=str(uuid.uuid4()), destination_id=str(uuid.uuid4())
+            )
+
+    assert exc_info.value.status_code == 500
+    assert exc_info.value.detail == {
+        "exec": "InternalServerError",
+        "message": "An unexpected error occurred while copying the data item",
+    }
+    assert "private-item-value" not in repr(exc_info.value.detail)
+    assert "private-item-value" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_copy_does_not_change_source_item_state():
     # pylint: disable=protected-access
     """Queued copies leave the source state unchanged."""
@@ -1644,20 +1682,26 @@ async def test_expired_rclone_job_is_reconciled_and_emits_outbox_event(monkeypat
 @pytest.mark.parametrize("owner_live", [True, False])
 async def test_removed_worker_jobs_are_quarantined_without_polling(owner_live, monkeypatch):
     """A replacement worker reconciles only after the owner's advisory lease is gone."""
-    migration = SimpleNamespace(
-        migration_id=1,
-        complete=False,
-        host_id="worker-removed",
-        job_id=27,
-        execution_id=uuid.uuid4(),
-        job_status={"finished": False},
-        destination_uid=None,
-        uid=None,
-    )
+    migrations = [
+        SimpleNamespace(
+            migration_id=index,
+            complete=False,
+            host_id="worker-removed",
+            job_id=27,
+            execution_id=uuid.uuid4(),
+            job_status={"finished": False},
+            destination_uid=None,
+            uid=None,
+        )
+        for index in (1, 2)
+    ]
     events = []
 
     class Session:
-        """Return the migration selected for owner-liveness checks."""
+        """Return owners first, then bounded rows for each unavailable owner."""
+
+        def __init__(self):
+            self.statements = []
 
         async def __aenter__(self):
             return self
@@ -1669,9 +1713,11 @@ async def test_removed_worker_jobs_are_quarantined_without_polling(owner_live, m
             """Start a fake transaction."""
             return _Transaction()
 
-        async def scalars(self, _statement):
-            """Return the migration selected for owner-liveness checks."""
-            return SimpleNamespace(all=lambda: [migration])
+        async def scalars(self, statement):
+            """Return one distinct owner, then that owner's migrations."""
+            self.statements.append(statement)
+            rows = ["worker-removed"] if len(self.statements) == 1 else migrations
+            return SimpleNamespace(all=lambda: rows)
 
         async def scalar(self, _statement):
             """No reservation exists for this legacy owner."""
@@ -1683,8 +1729,11 @@ async def test_removed_worker_jobs_are_quarantined_without_polling(owner_live, m
         async def ensure_active(self):
             """Keep the replacement worker lease active."""
 
+        owner_checks = []
+
         async def owner_is_live(self, _worker_id):
             """Return the selected owner-liveness state."""
+            self.owner_checks.append(_worker_id)
             return owner_live
 
     async def record_event(**kwargs):
@@ -1693,13 +1742,23 @@ async def test_removed_worker_jobs_are_quarantined_without_polling(owner_live, m
     monkeypatch.setattr(rclone_worker, "add_outbox_event", record_event)
     monkeypatch.setattr(rclone_worker, "_migration_to_dict", lambda item: dict(item.job_status))
 
-    count = await rclone_worker._reconcile_orphaned_migrations(Session, Lease(), "worker-2")
+    session = Session()
+    lease = Lease()
+    count = await rclone_worker._reconcile_orphaned_migrations(lambda: session, lease, "worker-2")
 
-    assert count == (0 if owner_live else 1)
-    assert bool(migration.job_status.get("reconciliation_required")) is (not owner_live)
-    assert len(events) == (0 if owner_live else 1)
-    assert migration.complete is False
-    assert migration.host_id == ("worker-removed" if owner_live else "worker-2")
+    assert count == (0 if owner_live else len(migrations))
+    assert lease.owner_checks == ["worker-removed"]
+    assert len(events) == (0 if owner_live else len(migrations))
+    assert all(migration.complete is False for migration in migrations)
+    assert all(
+        migration.host_id == ("worker-removed" if owner_live else "worker-2")
+        for migration in migrations
+    )
+    assert len(session.statements) == (1 if owner_live else 2)
+    if not owner_live:
+        row_claim = session.statements[1]
+        assert row_claim._limit_clause.value == rclone_worker._BATCH_SIZE
+        assert row_claim._for_update_arg.skip_locked is True
 
 
 @pytest.mark.asyncio
@@ -1783,8 +1842,66 @@ async def test_worker_lease_rejects_reconnected_postgres_session():
 
     with pytest.raises(rclone_worker.WorkerLeaseLost, match="session changed"):
         await lease.ensure_active()
-
     await lease.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lock_acquired", [True, False])
+async def test_worker_liveness_probe_uses_transaction_scoped_advisory_lock(lock_acquired):
+    """A liveness probe releases its advisory lock automatically at transaction end."""
+
+    class Transaction:
+        """Track the transaction that scopes the probe lock."""
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+    class Connection:
+        """Record the probe query and provide a transaction context."""
+
+        def __init__(self):
+            self.statement = None
+            self.begin_calls = 0
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        def begin(self):
+            """Start a transaction for the liveness probe."""
+            self.begin_calls += 1
+            return Transaction()
+
+        async def scalar(self, statement, _parameters=None):
+            """Return whether the probe acquired the transaction lock."""
+            self.statement = str(statement)
+            return lock_acquired
+
+    class Engine:
+        """Return the fake connection used by the probe."""
+
+        def __init__(self):
+            self.connection = Connection()
+
+        def connect(self):
+            """Connect to the fake database."""
+            return self.connection
+
+    engine = Engine()
+    lease = rclone_worker._WorkerLease(
+        engine, None, SimpleNamespace(owner_id="worker", lock_ids=(), backend_pid=1)
+    )
+    is_live = await lease.owner_is_live("worker")
+
+    assert is_live is not lock_acquired
+    assert engine.connection.begin_calls == 1
+    assert "pg_try_advisory_xact_lock" in engine.connection.statement
+    assert "pg_try_advisory_lock(" not in engine.connection.statement
 
 
 @pytest.mark.asyncio

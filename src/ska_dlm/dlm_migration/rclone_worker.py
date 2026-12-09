@@ -138,19 +138,11 @@ class _WorkerLease:
         """Check liveness without polling a job owned by another Rclone process."""
         async with self._engine.connect() as connection:
             lock_id = self._key_for_worker(worker_id)
-            acquired = await connection.scalar(
-                text("SELECT pg_try_advisory_lock(:lock_id)"), {"lock_id": lock_id}
-            )
-            if acquired:
-                try:
-                    await connection.scalar(
-                        text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": lock_id}
-                    )
-                finally:
-                    await connection.commit()
-                return False
-            await connection.commit()
-            return True
+            async with connection.begin():
+                acquired = await connection.scalar(
+                    text("SELECT pg_try_advisory_xact_lock(:lock_id)"), {"lock_id": lock_id}
+                )
+            return not acquired
 
     async def close(self) -> None:
         """Release the worker lease before closing its database connection."""
@@ -380,13 +372,12 @@ async def _prepare_remote_retry(
     except (OSError, RcloneException, RuntimeError, TypeError, ValueError) as exc:
         logger.exception("Unable to safely retry remote migration %s", migration.migration_id)
         migration.job_id = None
-        migration.job_status = {
-            "finished": False,
-            "reconciliation_required": True,
-            "error": f"Remote retry stopped: {exc}",
-            "_dlm_worker": worker_state,
-        }
-        await _resolve_failed_reservation(session, migration)
+        await _require_reconciliation(
+            session,
+            migration,
+            {"finished": False, "_dlm_worker": worker_state},
+            f"Remote retry stopped: {exc}",
+        )
         return None
 
 
@@ -1545,33 +1536,50 @@ async def _reconcile_orphaned_migrations(
     """Fence vanished owners and recover only provably isolated executions."""
     async with session_factory() as session:
         async with session.begin():
-            migrations = (
+            eligible = (
+                Migration.complete.is_(False),
+                or_(
+                    Migration.host_id.is_(None),
+                    Migration.host_id != worker_id,
+                    Migration.job_status["reconciliation_required"].as_boolean().is_(True),
+                ),
+                or_(Migration.job_id.is_not(None), Migration.execution_id.is_not(None)),
+            )
+            owner_ids = (
                 await session.scalars(
-                    select(Migration)
-                    .where(
-                        Migration.complete.is_(False),
-                        or_(
-                            Migration.host_id.is_(None),
-                            Migration.host_id != worker_id,
-                            Migration.job_status["reconciliation_required"].as_boolean().is_(True),
-                        ),
-                        or_(Migration.job_id.is_not(None), Migration.execution_id.is_not(None)),
-                    )
-                    .order_by(Migration.date)
-                    .with_for_update(skip_locked=True)
+                    select(Migration.host_id)
+                    .where(*eligible)
+                    .distinct()
+                    .order_by(Migration.host_id)
                 )
             ).all()
             reconciled = 0
-            for migration in migrations:
-                owner_id = migration.host_id
+            for owner_id in owner_ids:
                 if (
-                    owner_id != worker_id
-                    and owner_id is not None
+                    owner_id is not None
+                    and owner_id != worker_id
                     and await lease.owner_is_live(owner_id)
                 ):
                     continue
-                if await _recover_interrupted_migration(session, migration, worker_id):
-                    reconciled += 1
+                owner_filter = (
+                    Migration.host_id.is_(None)
+                    if owner_id is None
+                    else Migration.host_id == owner_id
+                )
+                migrations = (
+                    await session.scalars(
+                        select(Migration)
+                        .where(*eligible, owner_filter)
+                        .order_by(Migration.date)
+                        .limit(_BATCH_SIZE)
+                        .with_for_update(skip_locked=True)
+                    )
+                ).all()
+                for migration in migrations:
+                    if migration.host_id != owner_id:
+                        continue
+                    if await _recover_interrupted_migration(session, migration, worker_id):
+                        reconciled += 1
             await lease.ensure_active()
             return reconciled
 
@@ -2160,6 +2168,14 @@ async def _dispatch_queued_migration(
         if not destination_path or migration.destination_uid is None:
             raise ValueError("Destination path or UID missing")
     except ValueError as exc:
+        if worker_state.get("staging_path") or worker_state.get("abandoned_staging_paths"):
+            await _require_reconciliation(
+                session,
+                migration,
+                {**(migration.job_status or {}), "_dlm_worker": worker_state},
+                f"Unable to load migration configuration for retained staging: {exc}",
+            )
+            return None
         await _finish_migration(
             session,
             migration,
