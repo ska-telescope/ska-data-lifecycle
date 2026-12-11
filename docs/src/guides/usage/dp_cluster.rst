@@ -176,6 +176,60 @@ For further details, refer to the `rclone configuration docs <https://rclone.org
 
 If your destination storage isn't known to DLM, first initialise it (using the method above). Then initiate a migration:
 
+.. warning::
+
+   The worker trusts Rclone's copy success, checks that the destination is
+   absent, then uses a best-effort Rclone move to publish the staged data.
+   DLM records the source tree before copying and checks its membership, URIs,
+   and staged paths before publication. Extra or missing staged files and
+   changed trees require reconciliation. These checks do not read or hash file
+   content, and copied data items retain existing checksum metadata without
+   verifying it. Rclone's RC job results do not expose per-file transfer-time
+   hashes to DLM. Rclone's own checksum handling remains enabled and may
+   require additional reads or pre-upload hashing for some backends. Recording
+   and listing a large tree can still require substantial database space and
+   time, proportional to its number of items.
+   The absence check and move are not atomic: an external writer can
+   race publication and its data may be overwritten. Coordinate other writers
+   to both the destination and staging paths, and keep the source immutable
+   throughout the migration. Database transactions do not make storage
+   operations atomic or guarantee exactly-once execution.
+
+   Source URIs are required even when a destination override is supplied.
+   Destination and staging paths must remain beneath the configured storage
+   root after lexical normalization. This check is not a filesystem sandbox:
+   backend configuration and symbolic links must also be secured.
+
+   A failed or interrupted copy can leave partial destination data. The worker
+   does not delete it automatically because it cannot establish ownership.
+   Publication errors and migrations marked ``reconciliation_required`` are not automatically
+   retried: stop any old worker and inspect the destination before manually
+   reconciling the record. A permanently failed copy marks its unused reserved
+   UID deleted; uncertain jobs keep their reservation. For legacy jobs from the
+   old Rclone daemon, stop that daemon before inspecting the payload and
+   manually reconciling it.
+
+   For an explicitly local backend, a regular file moved with the same local
+   filesystem identity is recorded in a durable publication receipt before
+   finalizing database rows. If finalization rolls back, the worker can retry
+   after checking that identity and metadata still match. Containers, remote
+   backends, and interruptions before a receipt is committed do not have this
+   proof and can require reconciliation even when the move succeeded. The
+   receipt is not a content checksum and does not replace coordination with
+   external writers.
+
+   Failed copies involving S3 or SFTP are retried when Rclone reports a
+   retryable error. Retries use persisted exponential backoff and jitter, and
+   stop after five total copy attempts. Fatal or non-retryable errors fail;
+   missing retry classification requires reconciliation. A worker restart
+   quarantines unfinished jobs because the previous worker might still be
+   running. Retries reuse the owned staging path only while the recorded source
+   tree still matches. Stale extra files in staging block publication. Changes
+   to file bytes cannot be detected without independent content verification.
+   Rclone 1.75.1 restarts S3 multipart transfers rather than resuming
+   uploaded parts. If ``leave_parts_on_error`` is enabled, configure an S3
+   lifecycle rule to abort incomplete multipart uploads.
+
 .. code-block:: python
 
    migration_params = {

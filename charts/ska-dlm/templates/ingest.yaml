@@ -34,6 +34,11 @@ spec:
       labels:
         {{- include "ska-dlm.ingest.labels" . | nindent 8 }}
     spec:
+      {{- include "ska-dlm.nodeSelector" . | nindent 6 }}
+      {{- with .Values.ingest.securityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       initContainers:
         - name: wait-for-postgrest
           image: busybox:1.36
@@ -79,6 +84,8 @@ spec:
                 name: {{ include "ska-dlm.postgrest.db-auth-secret-name" $ }}
                 key: PGPORT
                 optional: true
+          - name: DLM_RCLONE_SSH_KEY_PATH
+            value: {{ printf "%s/id_rsa" .Values.sshKey.mountPath | quote }}
         ports:
         - containerPort: 80
           name: http-port
@@ -96,7 +103,19 @@ spec:
         - name: dlm-configmap
           mountPath: "/home/ska-dlm/.dlm"
           readOnly: true
+        - name: shared-storage
+          mountPath: {{ .Values.global.sharedpvc.mountPath | quote }}
+        - name: rclone-ssh-key
+          mountPath: {{ .Values.sshKey.mountPath | quote }}
+          readOnly: true
       volumes:
       - name: dlm-configmap
         configMap:
           name: {{ include "ska-dlm.fullname" . }}-configmap
+      - name: shared-storage
+        persistentVolumeClaim:
+          claimName: {{ .Values.global.sharedpvc.pvc.name }}
+      - name: rclone-ssh-key
+        secret:
+          secretName: {{ include "ska-dlm.ssh-key-secret.name" . }}
+          defaultMode: 0440

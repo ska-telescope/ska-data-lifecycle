@@ -1,0 +1,7 @@
+FROM alpine:3.22
+
+RUN apk upgrade --no-cache \
+    && apk add --no-cache ca-certificates openssh-client openssh-keygen
+
+COPY tests/ensure-rclone-ssh-key.sh /usr/local/bin/ensure-rclone-ssh-key
+RUN chmod 0755 /usr/local/bin/ensure-rclone-ssh-key

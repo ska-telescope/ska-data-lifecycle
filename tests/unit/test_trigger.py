@@ -1,4 +1,5 @@
 """Unit tests for trigger installation and external execution block handling."""
+
 import os
 from collections.abc import AsyncGenerator
 from pathlib import Path

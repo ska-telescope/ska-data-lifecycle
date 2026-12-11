@@ -4,7 +4,7 @@ from uuid import UUID
 
 from sqlalchemy import select, update
 
-from ska_dlm.common_types import PhaseType
+from ska_dlm.common_types import MIGRATION_ITEM_STATES, PhaseType
 from ska_dlm.dlm_db.models import DataItem, Storage
 
 from .common import PHASE_ORDER, BaseHeuristic, HeuristicResult
@@ -54,6 +54,7 @@ class ChangeOidPhaseHeuristic(BaseHeuristic):
         uid_stmt = select(Storage.storage_phase, DataItem.UID).where(
             DataItem.OID == oid,
             DataItem.deleted.is_(False),
+            DataItem.item_state.not_in(MIGRATION_ITEM_STATES),
             DataItem.storage_id == Storage.storage_id,
         )
         uid_result = await self.session.execute(uid_stmt)
@@ -253,6 +254,7 @@ class OidPhaseEnforceHeuristic(BaseHeuristic):
             uid_stmt = select(Storage.storage_phase).where(
                 DataItem.OID == oid,
                 DataItem.deleted.is_(False),
+                DataItem.item_state.not_in(MIGRATION_ITEM_STATES),
                 DataItem.storage_id == Storage.storage_id,
             )
             uid_result = await self.session.execute(uid_stmt)
@@ -319,6 +321,7 @@ class DecreaseOidPhaseHeuristic(BaseHeuristic):
             uid_stmt = select(DataItem.UID).where(
                 DataItem.OID == oid,
                 DataItem.deleted.is_(False),
+                DataItem.item_state.not_in(MIGRATION_ITEM_STATES),
             )
             uid_result = await self.session.execute(uid_stmt)
             all_uids = [row[0] for row in uid_result.fetchall()]

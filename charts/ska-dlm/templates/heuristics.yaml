@@ -34,6 +34,11 @@ spec:
       labels:
         {{- include "ska-dlm.heuristics.labels" . | nindent 8 }}
     spec:
+      {{- include "ska-dlm.nodeSelector" . | nindent 6 }}
+      {{- with .Values.heuristics.securityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       serviceAccountName: {{ printf "%s-postgrest" .Release.Name }}
       initContainers:
       # Have to use index as ska-db-migrations has a "-" which throws an error when using the dot notation
@@ -135,11 +140,25 @@ spec:
               value: "postgresql+asyncpg://$(PGUSER):$(PGPASSWORD)@$(PGHOST)/$(PGDATABASE)"
             - name: DLM_HEURISTIC_POLL_INTERVAL
               value: {{ .Values.heuristics.pollInterval | default 10 | quote }}
+            - name: DLM_RCLONE_SSH_KEY_PATH
+              value: {{ printf "%s/id_rsa" .Values.sshKey.mountPath | quote }}
           volumeMounts:
             - name: dlm-configmap
               mountPath: "/home/ska-dlm/.dlm"
+              readOnly: true
+            - name: shared-storage
+              mountPath: {{ .Values.global.sharedpvc.mountPath | quote }}
+            - name: rclone-ssh-key
+              mountPath: {{ .Values.sshKey.mountPath | quote }}
               readOnly: true
       volumes:
         - name: dlm-configmap
           configMap:
             name: {{ include "ska-dlm.fullname" . }}-configmap
+        - name: shared-storage
+          persistentVolumeClaim:
+            claimName: {{ .Values.global.sharedpvc.pvc.name }}
+        - name: rclone-ssh-key
+          secret:
+            secretName: {{ include "ska-dlm.ssh-key-secret.name" . }}
+            defaultMode: 0440

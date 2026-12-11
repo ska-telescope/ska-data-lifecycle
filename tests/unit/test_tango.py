@@ -1,4 +1,5 @@
 """Unit tests for the DLM Tango device."""
+
 # inspiredby:
 # https://gitlab.com/ska-telescope/sdp/ska-sdp-mock-receptor-devices/-/blob/main/tests/integration/test_mock_mccs_station_beam.py
 
@@ -13,7 +14,12 @@ from tango import DevState
 from tango.test_context import DeviceTestContext
 
 from ska_dlm import __version__
-from ska_dlm.dlm_tango.dlm_metrics_device import DLMMetrics, HealthState, _count_active_migrations
+from ska_dlm.dlm_tango.dlm_metrics_device import (
+    DLMMetrics,
+    HealthState,
+    _check_rclone_worker_connection,
+    _count_active_migrations,
+)
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.DEBUG)  # temp
@@ -71,6 +77,31 @@ def test_service_health_state(dlm_metrics_device, service_name):
         time.sleep(0.5)
 
     assert getattr(dlm_metrics_device, attribute_name) == HealthState.OK
+
+
+@pytest.mark.asyncio
+async def test_rclone_worker_health_requires_a_live_worker():
+    """Rclone health is based on the embedded worker's database connection."""
+    session = AsyncMock()
+    result = MagicMock()
+    result.scalar_one.return_value = True
+    session.execute.return_value = result
+
+    await _check_rclone_worker_connection(session)
+
+    assert "pg_stat_activity" in str(session.execute.await_args.args[0])
+
+
+@pytest.mark.asyncio
+async def test_rclone_worker_health_fails_when_no_worker_is_connected():
+    """A missing embedded worker is reported as unhealthy."""
+    session = AsyncMock()
+    result = MagicMock()
+    result.scalar_one.return_value = False
+    session.execute.return_value = result
+
+    with pytest.raises(ConnectionError, match="No embedded Rclone worker"):
+        await _check_rclone_worker_connection(session)
 
 
 @pytest.mark.asyncio

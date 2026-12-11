@@ -9,6 +9,7 @@ global:
     domainName: "sdhp.stfc.skao.int"  # external ingress domain; required for whitelisting redirects
   development: true  # true for local deployment (to trigger gateway & keycloak)
   storageClass: "localdisk"  # existing storage class
+  nodeSelector: {}
   cluster_domain: cluster.local # the internal Kubernetes DNS domain, used for communication between services inside the cluster
   operator: false # The SKA Tango operator
   tango_host: tango-databaseds:10000 # Tango database to connect to. Must be always be configured. <service_name>.<namespace>:port
@@ -17,6 +18,7 @@ global:
     # Shared PVC that can be mounted by multiple pods.
     # Default behaviour assumes the shared PVC is pre-provisioned (e.g. by CI/cluster tooling),
     # to avoid Helm upgrade failures due to immutable PVC fields.
+    mountPath: "/dlm"
     pv:
       create: false  # PV is cluster-scoped; do not create via Helm by default
       name: shared
@@ -42,19 +44,22 @@ fullnameOverride: ""
 ingest:
   component: ingest
   subsystem: data-lifecycle-management
-  image: artefact.skao.int/ska-data-lifecycle
-  version: "2.5.1"
+  image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
+  version: "12fd4d8c"
   imagePullPolicy: Always
   replicas: 1
+  securityContext:
+    fsGroup: 1000
 
 storage:
   component: storage
   subsystem: data-lifecycle-management
-  image: artefact.skao.int/ska-data-lifecycle
-  version: "2.5.1"
+  image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
+  version: "12fd4d8c"
   imagePullPolicy: Always
   replicas: 1
-  securityContext: {}
+  securityContext:
+    fsGroup: 1000
   mountPath: "/dlm"
 
   locations: # Location endpoints (can list multiple)
@@ -79,6 +84,7 @@ storage:
           port: 22
           user: root
           key_file: "/root/.ssh/id_rsa"
+          known_hosts_file: "none"
 
     - name: local
       location: SKA-DEV
@@ -90,21 +96,21 @@ storage:
         name: local
         type: alias
         parameters:
-          remote: "/data"
+          remote: "/dlm"
 
 migration:
   component: migration
   subsystem: data-lifecycle-management
-  image: artefact.skao.int/ska-data-lifecycle
-  version: "2.5.1"
+  image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
+  version: "12fd4d8c"
   imagePullPolicy: Always
   replicas: 1
 
 request:
   component: request
   subsystem: data-lifecycle-management
-  image: artefact.skao.int/ska-data-lifecycle
-  version: "2.5.1"
+  image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
+  version: "12fd4d8c"
   imagePullPolicy: Always
   replicas: 1
 
@@ -142,10 +148,12 @@ postgrest:
 heuristics:
   component: heuristics
   subsystem: data-lifecycle-management
-  image: artefact.skao.int/ska-data-lifecycle
-  version: "2.5.1"
+  image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
+  version: "12fd4d8c"
   imagePullPolicy: Always
   replicas: 1
+  securityContext:
+    fsGroup: 1000
 
 ska-db-migrations:
   engine: liquibase
@@ -166,6 +174,7 @@ postgresql:
   enabled: true  # whether to deploy a local 'test' DB instead of connecting to an existing DB
   image: postgres
   version: "17-bookworm"
+  imagePullPolicy: IfNotPresent
 
   auth:
   # Used for local PostgreSQL bootstrap when postgresql.enabled=true
@@ -187,28 +196,31 @@ postgresql:
 
 # ------ Supporting infrastructure ------
 
-rclone:
-  component: rclone
+sshKey:
+  secretName: ""
+  mountPath: "/run/dlm-rclone-ssh"
+  bootstrap:
+    kubectl:
+      image: alpine/k8s
+      version: "1.30.14"
+      imagePullPolicy: IfNotPresent
+    sshKeygen:
+      image: linuxserver/openssh-server
+      version: "version-9.9_p2-r0"
+      imagePullPolicy: IfNotPresent
+
+rcloneWorker:
+  component: rclone-worker
   subsystem: data-lifecycle-management
-  image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle-rclone
-  version: "608e5ef5"
+  image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
+  version: "12fd4d8c"
   imagePullPolicy: Always
   replicas: 1
-  securityContext: {}
-  keyPath: "/dlm/users/dlm/.ssh/"
-  mountPath: "/dlm"
-
-  secret:
-    enabled: false
-    name: ""
-    mountPoint: "/secrets/"
-    ssl_key_name: ""
-    ssl_cert_name: ""
-    vault:
-      enabled: false
-      mount: ""
-      type: kv-v2
-      path: ""
+  pollInterval: 10
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
 
 rabbitmq: # internal message queue between DLM server and client
   enabled: true
@@ -235,8 +247,8 @@ outbox:
   enabled: true # true if rabbitmq enabled
   component: outbox
   subsystem: data-lifecycle-management
-  image: artefact.skao.int/ska-data-lifecycle
-  version: "2.5.1"
+  image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
+  version: "12fd4d8c"
   imagePullPolicy: Always
   replicas: 1
   rabbitmq:
@@ -250,7 +262,7 @@ gateway:
   component: gateway
   subsystem: data-lifecycle-management
   image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle-test-gateway
-  version: "608e5ef5"
+  version: "12fd4d8c"
   imagePullPolicy: Always
   replicas: 1
   secret:
@@ -261,7 +273,7 @@ keycloak:
   component: keycloak
   subsystem: data-lifecycle-management
   image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle-test-keycloak
-  version: "608e5ef5"
+  version: "12fd4d8c"
   imagePullPolicy: Always
   replicas: 1
   use_https: true
@@ -284,18 +296,17 @@ ska-tango-devices:
       metadata:
         component: tango
       image:
-        registry: artefact.skao.int
+        registry: registry.gitlab.com/ska-telescope/ska-data-lifecycle
         name: ska-data-lifecycle
-        tag: 2.5.1
+        tag: 2.5.1-dev.c12fd4d8c
         imagePullPolicy: IfNotPresent
       device_classes:
         - 'ska_dlm.dlm_tango.dlm_metrics_device.DLMMetrics'
       env:
-        DLM_IMAGE: artefact.skao.int/ska-data-lifecycle:2.5.1
+        DLM_IMAGE: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle:12fd4d8c
         DLM_SKIP_CONFIG: "true" # Temporary workaround while src/ska_dlm/config.yaml is being phased out
         # TODO: Figure out how to derive service URL's from the Helm release name instead of hardcoding it.
         DLM_POSTGREST_URL: "http://{{ .Release.Name }}-postgrest/" # Service port 80, forwarding to container port 3001
-        DLM_RCLONE_URL: "http://{{ .Release.Name }}-rclone:80/" # Service port 80, forwarding to container port 5572
         DLM_HEURISTICS_URL: "http://{{ .Release.Name }}-heuristics/" # TODO. No HTTP endpoint (yet)
         DLM_STORAGE_URL: "http://{{ .Release.Name }}-storage/"
         DLM_MIGRATION_URL: "http://{{ .Release.Name }}-migration/"
@@ -383,6 +394,7 @@ archive:
   version: "latest"
   imagePullPolicy: Always
   replicas: 1
-  securityContext: {}
+  securityContext:
+    fsGroup: 1000
   pvcName: "shared"
   mountPath: "/dlm"

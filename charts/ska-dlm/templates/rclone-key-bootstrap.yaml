@@ -1,0 +1,159 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "ska-dlm.ssh-key-bootstrap.name" . }}
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-3"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded,hook-failed
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "ska-dlm.ssh-key-bootstrap.name" . }}
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-2"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded,hook-failed
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames:
+      - {{ include "ska-dlm.ssh-key-secret.name" . | quote }}
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "ska-dlm.ssh-key-bootstrap.name" . }}
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-1"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded,hook-failed
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "ska-dlm.ssh-key-bootstrap.name" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "ska-dlm.ssh-key-bootstrap.name" . }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "ska-dlm.ssh-key-bootstrap.name" . }}
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "0"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: rclone-key-bootstrap
+    spec:
+      restartPolicy: Never
+      serviceAccountName: {{ include "ska-dlm.ssh-key-bootstrap.name" . }}
+      initContainers:
+        - name: check-key-secret
+          image: "{{ .Values.sshKey.bootstrap.kubectl.image }}:{{ .Values.sshKey.bootstrap.kubectl.version }}"
+          imagePullPolicy: {{ .Values.sshKey.bootstrap.kubectl.imagePullPolicy }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              existing_secret="$(kubectl get secret "$SSH_KEY_SECRET_NAME" \
+                --namespace "$POD_NAMESPACE" --ignore-not-found --output=name)"
+              if [ -n "$existing_secret" ]; then
+                umask 077
+                decode_key() {
+                  base64 -d < "$1" > "$2" 2>/dev/null || base64 -D < "$1" > "$2" 2>/dev/null
+                }
+                kubectl get secret "$SSH_KEY_SECRET_NAME" --namespace "$POD_NAMESPACE" \
+                  --output=jsonpath='{.data.id_rsa}' > /keys/private.base64
+                kubectl get secret "$SSH_KEY_SECRET_NAME" --namespace "$POD_NAMESPACE" \
+                  --output=jsonpath='{.data.id_rsa\.pub}' > /keys/public.base64
+                if [ ! -s /keys/private.base64 ] || [ ! -s /keys/public.base64 ] ||
+                  ! decode_key /keys/private.base64 /keys/id_rsa ||
+                  ! decode_key /keys/public.base64 /keys/id_rsa.pub ||
+                  [ ! -s /keys/id_rsa ] || [ ! -s /keys/id_rsa.pub ]; then
+                  echo "Existing SSH key Secret is missing a key-pair file" >&2
+                  exit 1
+                fi
+                rm -f /keys/private.base64 /keys/public.base64
+                touch /keys/existing-candidate
+              fi
+          env:
+            - name: SSH_KEY_SECRET_NAME
+              value: {{ include "ska-dlm.ssh-key-secret.name" . | quote }}
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          volumeMounts:
+            - name: keys
+              mountPath: /keys
+        - name: generate-key
+          image: "{{ .Values.sshKey.bootstrap.sshKeygen.image }}:{{ .Values.sshKey.bootstrap.sshKeygen.version }}"
+          imagePullPolicy: {{ .Values.sshKey.bootstrap.sshKeygen.imagePullPolicy }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              umask 077
+              if [ ! -e /keys/existing-candidate ]; then
+                ssh-keygen -q -t rsa -b 4096 -N '' -f /keys/id_rsa
+              fi
+              if [ ! -s /keys/id_rsa ] || [ ! -s /keys/id_rsa.pub ] ||
+                ! derived="$(ssh-keygen -y -P '' -f /keys/id_rsa 2>/dev/null)"; then
+                echo "Unable to validate SSH key pair" >&2
+                exit 1
+              fi
+              derived_fields="$(printf '%s\n' "$derived" | awk 'NF >= 2 { print $1, $2; exit }')"
+              public_fields="$(awk 'NF >= 2 { print $1, $2; exit }' /keys/id_rsa.pub)"
+              if [ -z "$derived_fields" ] || [ "$derived_fields" != "$public_fields" ]; then
+                echo "SSH key pair does not match" >&2
+                exit 1
+              fi
+              if [ -e /keys/existing-candidate ]; then
+                touch /keys/existing
+              fi
+          volumeMounts:
+            - name: keys
+              mountPath: /keys
+      containers:
+        - name: create-key-secret
+          image: "{{ .Values.sshKey.bootstrap.kubectl.image }}:{{ .Values.sshKey.bootstrap.kubectl.version }}"
+          imagePullPolicy: {{ .Values.sshKey.bootstrap.kubectl.imagePullPolicy }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              if [ -e /keys/existing ]; then
+                exit 0
+              fi
+              kubectl create secret generic "$SSH_KEY_SECRET_NAME" \
+                --namespace "$POD_NAMESPACE" \
+                --from-file=id_rsa=/keys/id_rsa \
+                --from-file=id_rsa.pub=/keys/id_rsa.pub
+          env:
+            - name: SSH_KEY_SECRET_NAME
+              value: {{ include "ska-dlm.ssh-key-secret.name" . | quote }}
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          volumeMounts:
+            - name: keys
+              mountPath: /keys
+      volumes:
+        - name: keys
+          emptyDir:
+            medium: Memory

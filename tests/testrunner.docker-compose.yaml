@@ -10,7 +10,7 @@ services:
        context: ..
        dockerfile: tests/Dockerfile-testrunner
     volumes:
-      - shared-tmpfs:/dlm
+      - data:/dlm
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
       DATABASE_URL: "postgresql+asyncpg://ska_dlm_admin:password@dlm_db:5432/ska_dlm_testing"
@@ -22,7 +22,6 @@ services:
       PGPASSWORD: "password"
       PGDATABASE: "ska_dlm_testing"
       DLM_POSTGREST_URL: "http://dlm_postgrest:3000"
-      DLM_RCLONE_URL: "https://dlm_rclone:5572"
       DLM_STORAGE_URL: "http://dlm_storage:80"
       DLM_MIGRATION_URL: "http://dlm_migration:80"
       DLM_INGEST_URL: "http://dlm_ingest:80"
@@ -35,4 +34,5 @@ services:
       - dlm_storage
       - dlm_ingest
       - dlm_migration
+      - dlm_rclone_worker
       - dlm_outbox

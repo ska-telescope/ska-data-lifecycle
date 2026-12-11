@@ -74,10 +74,19 @@ The storage manager exposes a number of storage related functions and is also ru
 
 The DLM Migration Manager Module
 --------------------------------
-This manager is also a FastAPI based daemon. Currently we have chosen to use rclone running in server mode to provide this functionality. However, the DLM system allows to plugin other migration services as well. It is also possible to use multiple ones to cover specific requirements for certain storage backends. rclone is extremely versatile and will hopefully cover our needs for the most part, at least in the early stages. Whether it is performant enough to copy/move many PB of data across the globe has to be verified. In addition to the rclone functionality the DLM module exposes two functions:
+The FastAPI Migration Manager queues ``copy_data_item`` requests and reserves an
+CONSTRUCTING destination item. A separate, database-leased worker uses embedded
+Rclone to copy into a migration-owned staging path, verify the registered tree,
+and publish it to the final destination. Only verified publication makes the
+destination tree READY and the migration complete; the source is retained.
+Transient failures and safely fenced interrupted copies retry into isolated
+stages. Permanent failures or unsafe publication/ownership outcomes become
+IRRECONCILABLE, retaining their evidence and payloads rather than becoming DELETED.
 
-  - copy_data_item, the high level function to copy a data_item from one storage volume to another. This function integrates all the required lower level function calls and checks.
-  - rclone_copy, the lowest level copy function, directly calling the rclone server. In future versions this function will not be exposed directly anymore.
+.. toctree::
+   :maxdepth: 1
+
+   migration
 
 The DLM Request Manager Module
 ------------------------------

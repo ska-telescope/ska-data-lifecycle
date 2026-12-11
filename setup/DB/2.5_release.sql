@@ -1,13 +1,8 @@
-
 -- SQL script for release 2.5
 
 --changeset dlm:2.5-release
 
 --- Migration changes
-
---- NOTE: 
---- Using uid and oid which assumes its all on the same storage system. 
---- Migration does not currently support cross storage system references using oids.
 
 CREATE TABLE IF NOT EXISTS dlm.data_item_children (
     id uuid DEFAULT gen_random_uuid() PRIMARY KEY,

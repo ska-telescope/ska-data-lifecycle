@@ -1,4 +1,11 @@
-FROM keycloak/keycloak:25.0.0 AS builder
+FROM registry.access.redhat.com/ubi10/ubi-minimal:10.1 AS guava
+RUN microdnf install -y curl \
+    && curl --fail --location --silent --show-error \
+      https://repo1.maven.org/maven2/com/google/guava/guava/33.8.0-jre/guava-33.8.0-jre.jar \
+      --output /guava.jar \
+    && microdnf clean all
+
+FROM keycloak/keycloak:26.8.2 AS builder
 
 # Enable health and metrics support
 ENV KC_HEALTH_ENABLED=true
@@ -6,14 +13,27 @@ ENV KC_METRICS_ENABLED=true
 ENV KC_DB=postgres
 
 WORKDIR /opt/keycloak
+COPY --from=guava /guava.jar /opt/keycloak/lib/lib/main/com.google.guava.guava-33.6.0-jre.jar
 # for demonstration purposes only, please make sure to use proper certificates in production instead
 RUN keytool -genkeypair -storepass password -storetype PKCS12 -keyalg RSA -keysize 2048 -dname "CN=server" -alias server -ext "SAN:c=DNS:localhost,IP:127.0.0.1" -keystore conf/server.keystore
 
 RUN /opt/keycloak/bin/kc.sh build --health-enabled=true --metrics-enabled=true
 
-FROM keycloak/keycloak:25.0.0
-COPY --from=builder /opt/keycloak/ /opt/keycloak/
+FROM registry.access.redhat.com/ubi10/ubi-minimal:10.1
 
+RUN microdnf upgrade -y \
+    && microdnf install -y java-21-openjdk-headless bash coreutils-single grep \
+    && microdnf clean all
+
+ENV JAVA_HOME=/usr/lib/jvm/java-21-openjdk
+ENV PATH="${JAVA_HOME}/bin:${PATH}"
+
+COPY --from=builder /opt/keycloak/ /opt/keycloak/
+RUN chown -R 1000:0 /opt/keycloak
+
+USER 1000
+
+ENV KC_RUN_IN_CONTAINER=true
 ENV KC_HEALTH_ENABLED=true
 ENV KC_METRICS_ENABLED=true
 ENV KC_DB=postgres

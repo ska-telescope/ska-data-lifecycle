@@ -181,7 +181,7 @@ class DataItem(Base):
     OID = Column("oid", UUID(as_uuid=True), nullable=True)
     item_version = Column(Integer, default=1)
     item_name = Column(String, nullable=True)
-    item_tags = Column(JSONB, nullable=True)
+    item_tags = Column(JSONB(none_as_null=True), nullable=True)
     storage_id = Column(UUID(as_uuid=True), ForeignKey("dlm.storage.storage_id"), nullable=True)
     uri = Column(String, nullable=True, default="inline://item_value")
     item_value = Column(Text, nullable=True, default="")
@@ -285,14 +285,16 @@ class DataItem(Base):
     last_check = Column(DateTime(timezone=False), nullable=True)
     item_owner = Column(String, nullable=False, default="SKA")
     item_group = Column(String, nullable=False, default="SKA")
-    ACL = Column("acl", JSONB, nullable=True)
+    ACL = Column("acl", JSONB(none_as_null=True), nullable=True)
     activate_method = Column(String, nullable=True)
     item_size = Column(Integer, nullable=True)
     decompressed_size = Column(Integer, nullable=True)
     compression_method = Column(String, nullable=True)
     parents = Column(UUID(as_uuid=True), nullable=True)
     children = Column(UUID(as_uuid=True), nullable=True)
-    item_metadata = Column("metadata", JSONB, nullable=True)  # SQL column name is metadata
+    item_metadata = Column(
+        "metadata", JSONB(none_as_null=True), nullable=True
+    )  # SQL column name is metadata
 
     storage = relationship("Storage", back_populates="data_items")
 
@@ -350,9 +352,13 @@ class Migration(Base):
     __table_args__ = {"schema": "dlm"}
 
     migration_id = Column(BigInteger, primary_key=True)
-    job_id = Column(BigInteger, nullable=False)
-    oid = Column(UUID(as_uuid=True), nullable=False)
-    url = Column(String, nullable=False)
+    job_id = Column(BigInteger, nullable=True)
+    uid = Column(UUID(as_uuid=True), nullable=True)
+    destination_uid = Column(UUID(as_uuid=True), nullable=True)
+    destination_path = Column(String, nullable=True)
+    execution_id = Column(UUID(as_uuid=True), nullable=True)
+    host_id = Column(String, nullable=True)
+    url = Column(String, nullable=True)
     source_storage_id = Column(
         UUID(as_uuid=True), ForeignKey("dlm.storage.storage_id"), nullable=False
     )
@@ -361,17 +367,51 @@ class Migration(Base):
     )
     user = Column(String, nullable=False, default="SKA")
     group = Column(String, nullable=False, default="SKA")
-    job_status = Column(JSONB, nullable=True)
-    job_stats = Column(JSONB, nullable=True)
+    job_status = Column(JSONB(none_as_null=True), nullable=True)
+    job_stats = Column(JSONB(none_as_null=True), nullable=True)
     complete = Column(Boolean, default=False)
     date = Column(DateTime(timezone=False), nullable=False, server_default=func.now())
     completion_date = Column(DateTime(timezone=False), nullable=True)
     command = Column(String, nullable=True)
-    migration_metadata = Column("metadata", JSONB, nullable=True)
+    migration_metadata = Column("metadata", JSONB(none_as_null=True), nullable=True)
     origin = Column(String, nullable=True)
 
     source_storage = relationship("Storage", foreign_keys=[source_storage_id])
     destination_storage = relationship("Storage", foreign_keys=[destination_storage_id])
+
+
+class MigrationSnapshotItem(Base):
+    """Source item metadata captured before a migration copy."""
+
+    # pylint: disable=too-few-public-methods
+    __tablename__ = "migration_snapshot_item"
+    __table_args__ = {"schema": "dlm"}
+
+    migration_id = Column(
+        BigInteger, ForeignKey("dlm.migration.migration_id", ondelete="CASCADE"), primary_key=True
+    )
+    source_uid = Column(UUID(as_uuid=True), primary_key=True)
+    uri = Column(String, nullable=False)
+    item_type = Column(String, nullable=False)
+    storage_id = Column(UUID(as_uuid=True), nullable=False)
+
+
+class MigrationSnapshotEdge(Base):
+    """A migration-scoped parent-child edge captured before copying.
+
+    Edges are separate rows because a source item may have multiple parents;
+    keeping them normalized also makes snapshot comparison practical for large trees.
+    """
+
+    # pylint: disable=too-few-public-methods
+    __tablename__ = "migration_snapshot_edge"
+    __table_args__ = {"schema": "dlm"}
+
+    migration_id = Column(
+        BigInteger, ForeignKey("dlm.migration.migration_id", ondelete="CASCADE"), primary_key=True
+    )
+    parent_uid = Column(UUID(as_uuid=True), primary_key=True)
+    child_uid = Column(UUID(as_uuid=True), primary_key=True)
 
 
 class Outbox(Base):

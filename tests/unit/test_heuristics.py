@@ -72,19 +72,22 @@ class TestUpdateStorageUsageHeuristic:
             objects_result,
             MagicMock(),
         ]
+        about_calls = []
 
         monkeypatch.setattr(
             "ska_dlm.dlm_heuristics.heuristics.dlm_storage_requests.get_storage_config",
             lambda storage_id: [{"name": "remote", "root_path": "/data"}],
         )
         monkeypatch.setattr(
-            "ska_dlm.dlm_heuristics.heuristics.dlm_storage_requests.rclone_about",
-            lambda volume: {"total": 1000, "used": 250, "objects": 12},
+            "ska_dlm.dlm_heuristics.heuristics.dlm_storage_requests._rclone_about",
+            lambda volume, backend_config: about_calls.append((volume, backend_config))
+            or {"total": 1000, "used": 250, "objects": 12},
         )
 
         result = await heuristic.execute()
 
         assert result.success is True
+        assert about_calls == [("remote:/data", {"name": "remote", "root_path": "/data"})]
         assert result.message == "Updated storage usage"
         assert result.data["storages"] == [
             {
@@ -123,8 +126,8 @@ class TestUpdateStorageUsageHeuristic:
             lambda storage_id: [{"name": "remote", "root_path": "/data"}],
         )
         monkeypatch.setattr(
-            "ska_dlm.dlm_heuristics.heuristics.dlm_storage_requests.rclone_about",
-            lambda volume: {"total": 1000, "used": 250, "objects": 12},
+            "ska_dlm.dlm_heuristics.heuristics.dlm_storage_requests._rclone_about",
+            lambda volume, backend_config: {"total": 1000, "used": 250, "objects": 12},
         )
 
         result = await heuristic.execute()

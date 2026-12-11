@@ -17,6 +17,7 @@ from tango.server import Device, attribute, device_property
 
 from ska_dlm import __version__
 from ska_dlm.dlm_db import Migration, Storage
+from ska_dlm.dlm_migration.rclone_worker_constants import RCLONE_WORKER_APPLICATION_NAME
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -39,7 +40,7 @@ class DLMMetrics(Device):
 
     @attribute
     def rcloneHealthState(self) -> HealthState:
-        """Return the health of the DLM rclone service."""
+        """Return the health of Rclone-backed storage and migration operations."""
         return self._rclone_health_state
 
     @attribute
@@ -203,11 +204,6 @@ class DLMMetrics(Device):
                     os.getenv("DLM_POSTGREST_URL", "http://ska-dlm-postgrest:80").rstrip("/"),
                 )
                 self._update_health(
-                    "rclone",
-                    _check_rclone_health,
-                    os.getenv("DLM_RCLONE_URL", "http://ska-dlm-rclone:80").rstrip("/"),
-                )
-                self._update_health(
                     "storage",
                     _check_http_health,
                     os.getenv("DLM_STORAGE_URL", "http://ska-dlm-storage:80").rstrip("/")
@@ -269,12 +265,21 @@ class DLMMetrics(Device):
             except Exception:  # pylint: disable=broad-exception-caught
                 logger.exception("PostgreSQL health check failed.")
                 self._postgres_health_state = HealthState.FAILED
+                self._rclone_health_state = HealthState.FAILED
                 # reset attributes:
                 self._migrations_in_progress = float("nan")
                 self._storage_endpoints = []
 
             else:
                 self._postgres_health_state = HealthState.OK
+
+                try:
+                    await _check_rclone_worker_connection(session)
+                except Exception:  # pylint: disable=broad-exception-caught
+                    logger.exception("Rclone worker health check failed.")
+                    self._rclone_health_state = HealthState.FAILED
+                else:
+                    self._rclone_health_state = HealthState.OK
 
                 try:
                     self._migrations_in_progress = float(await _count_active_migrations(session))
@@ -307,15 +312,20 @@ def _check_http_health(url: str) -> None:
     response.raise_for_status()
 
 
-def _check_rclone_health(url: str) -> None:
-    """Check whether Rclone's Remote Control API is responding."""
-    response = requests.post(
-        f"{url.rstrip('/')}/rc/noop",
-        json={"my_key": "my_value"},
-        timeout=5,
-        verify=False,
+async def _check_rclone_worker_connection(session: AsyncSession) -> None:
+    """Verify that an embedded Rclone worker is connected to PostgreSQL."""
+    result = await session.execute(
+        text(
+            "SELECT EXISTS ("
+            "SELECT 1 FROM pg_stat_activity "
+            "WHERE application_name = :application_name "
+            "AND datname = current_database()"
+            ")"
+        ),
+        {"application_name": RCLONE_WORKER_APPLICATION_NAME},
     )
-    response.raise_for_status()
+    if not result.scalar_one():
+        raise ConnectionError("No embedded Rclone worker is connected to PostgreSQL")
 
 
 async def _check_postgres_connection(session: AsyncSession):

@@ -5,7 +5,7 @@ import logging
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ska_dlm.common_types import PhaseType
+from ska_dlm.common_types import MIGRATION_ITEM_STATES, PhaseType
 from ska_dlm.dlm_db.models import DataItem, Storage
 from ska_dlm.dlm_storage import dlm_storage_requests
 
@@ -36,7 +36,9 @@ class UpdateStorageUsageHeuristic(BaseHeuristic):
                     if not config:
                         raise RuntimeError("No rclone configuration found")
                     volume = f"{config[0]['name']}:{config[0].get('root_path', '/')}"
-                    about = dlm_storage_requests.rclone_about(volume)
+                    about = dlm_storage_requests._rclone_about(  # pylint: disable=protected-access
+                        volume, backend_config=config[0]
+                    )
                     total = int(about.get("total", -1))
                     used_stmt = select(func.coalesce(func.sum(DataItem.item_size), 0)).where(
                         DataItem.storage_id == storage_id,
@@ -131,6 +133,7 @@ class HighWaterMarkHeuristic(BaseHeuristic):
         uid_stmt = select(Storage.storage_phase).where(
             DataItem.OID == oid,
             DataItem.deleted.is_(False),
+            DataItem.item_state.not_in(MIGRATION_ITEM_STATES),
             DataItem.storage_id == Storage.storage_id,
         )
         uid_result = await self.session.execute(uid_stmt)
@@ -148,6 +151,7 @@ class HighWaterMarkHeuristic(BaseHeuristic):
         uid_stmt = select(Storage.storage_phase, DataItem.UID).where(
             DataItem.OID == oid,
             DataItem.deleted.is_(False),
+            DataItem.item_state.not_in(MIGRATION_ITEM_STATES),
             DataItem.storage_id == Storage.storage_id,
         )
         uid_result = await self.session.execute(uid_stmt)
@@ -262,6 +266,7 @@ class HighWaterMarkHeuristic(BaseHeuristic):
                 candidates_stmt = select(DataItem).where(
                     DataItem.storage_id == storage_id,
                     DataItem.deleted.is_(False),
+                    DataItem.item_state.not_in(MIGRATION_ITEM_STATES),
                 )
                 candidates_result = await self.session.execute(candidates_stmt)
                 candidates = sorted(

@@ -1,18 +1,20 @@
-FROM python:3.12
-
-RUN apt-get update && apt-get install -y
-
-ARG POETRY_VERSION=2.5.1
-RUN pip install poetry==${POETRY_VERSION}
+FROM artefact.skao.int/ska-build-python-ubuntu24:1.1.6 AS buildenv
 
 WORKDIR /app
 
 # cache external dependencies
 COPY pyproject.toml poetry.lock ./
 RUN poetry config virtualenvs.in-project true \
-    && poetry install --only main,test --no-root
+    && poetry env use python3.12 \
+    && poetry install --only main,test --no-root \
+    && poetry run python -m pip install --no-cache-dir --upgrade pip setuptools==84.2.1
 
 COPY ./ ./
 RUN poetry install --only main,test
+RUN rm -f /app/.venv/lib/python3.12/site-packages/pip/_vendor/bom.cdx.json
 
+FROM artefact.skao.int/ska-python-ubuntu24:1.1.6 AS runtime
+
+WORKDIR /app
+COPY --from=buildenv /app /app
 ENV PATH="/app/.venv/bin:${PATH}"

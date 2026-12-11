@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="1400" viewBox="0 0 1100 1400">
+  <title>Rclone migration UML sequence diagram</title>
+  <desc>CONSTRUCTING destination reservation, isolated copy attempts, publication receipt and claim, verification and atomic READY completion. Restart recovery fences prior executions. Permanent or unsafe outcomes become IRRECONCILABLE without deleting retained payloads.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0,0 L10,4 L0,8 Z" fill="#263238"/></marker>
+    <style>
+      text { font: 14px sans-serif; fill: #263238; }
+      .head { fill: #e3eef8; stroke: #263238; }
+      .life { stroke: #78909c; stroke-dasharray: 6 5; }
+      .call { stroke: #263238; fill: none; marker-end: url(#arrow); }
+      .reply { stroke-dasharray: 5 4; }
+      .frame { fill: none; stroke: #546e7a; }
+      .note { fill: #fff8d8; stroke: #9e8c40; }
+      .label { font-weight: bold; }
+    </style>
+  </defs>
+  <rect width="1100" height="1400" fill="white"/>
+  <text x="550" y="26" text-anchor="middle" class="label">Staged migration: durable intent before remote effects</text>
+  <g class="head">
+    <rect x="15" y="45" width="130" height="42"/>
+    <rect x="205" y="45" width="150" height="42"/>
+    <rect x="425" y="45" width="150" height="42"/>
+    <rect x="685" y="45" width="150" height="42"/>
+    <rect x="915" y="45" width="170" height="42"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="80" y="71">Client / heuristic</text>
+    <text x="280" y="71">Migration API</text>
+    <text x="500" y="71">PostgreSQL + outbox</text>
+    <text x="760" y="71">Rclone worker</text>
+    <text x="1000" y="71">Embedded Rclone</text>
+  </g>
+  <g class="life">
+    <path d="M80,87 V1360"/><path d="M280,87 V1360"/><path d="M500,87 V1360"/>
+    <path d="M760,87 V1360"/><path d="M1000,87 V1360"/>
+  </g>
+  <path class="call" d="M80,125 H280"/><text x="95" y="116">copy_data_item</text>
+  <path class="call" d="M280,165 H500"/><text x="288" y="150">Validate source / reserve destination</text>
+  <path class="call reply" d="M500,200 H280"/><text x="302" y="190">COMMIT queued + CONSTRUCTING</text>
+  <path class="call reply" d="M280,235 H80"/><text x="95" y="225">Migration ID + destination UID</text>
+  <path class="call" d="M760,275 H500"/><text x="515" y="264">Acquire generation lease / lock migration</text>
+  <path class="call" d="M760,320 H500"/><text x="510" y="305">Snapshot tree + claim execution + owned stage</text>
+  <path class="call reply" d="M500,350 H760"/><text x="565" y="340">COMMIT uncertain copy claim</text>
+  <path class="call" d="M760,390 H1000"/><text x="770" y="378">Async copy source to stage</text>
+  <path class="call reply" d="M1000,420 H760"/><text x="835" y="410">Copy job ID</text>
+  <path class="call" d="M760,455 H500"/><text x="545" y="443">COMMIT job ID / clear uncertainty</text>
+  <rect class="frame" x="735" y="473" width="345" height="92"/>
+  <text x="742" y="491" class="label">loop [copy running]</text>
+  <path class="call" d="M760,520 H1000"/><text x="800" y="510">job/status</text>
+  <path class="call reply" d="M1000,550 H760"/><text x="790" y="540">Status; core/stats when finished</text>
+  <rect class="frame" x="420" y="585" width="660" height="382"/>
+  <text x="430" y="604" class="label">alt [copy successful]</text>
+  <path class="call" d="M760,635 H500"/><text x="515" y="623">COMMIT publication_pending</text>
+  <path class="call" d="M760,675 H1000"/><text x="770" y="661">Verify stage / final path absent</text>
+  <path class="call" d="M760,715 H500"/><text x="510" y="700">Revalidate snapshot; receipt + publication claim</text>
+  <path class="call reply" d="M500,745 H760"/><text x="610" y="735">COMMIT both</text>
+  <path class="call" d="M760,780 H1000"/><text x="770" y="768">Async move stage to final path</text>
+  <path class="call reply" d="M1000,810 H760"/><text x="810" y="800">Publication job ID</text>
+  <path class="call" d="M760,845 H500"/><text x="540" y="832">COMMIT publication job ID</text>
+  <path class="call" d="M760,885 H1000"/><text x="770" y="870">Poll; verify final tree / stage absent</text>
+  <path class="call" d="M760,935 H500"/><text x="510" y="915">COMMIT READY tree + complete + update event</text>
+  <text x="510" y="953">Remove snapshot; retain source and its payload</text>
+  <rect class="frame" x="420" y="985" width="660" height="310"/>
+  <text x="430" y="1006" class="label">alt [copy failure or uncertain remote outcome]</text>
+  <path class="call" d="M760,1045 H500"/><text x="510" y="1029">Retryable S3/SFTP: COMMIT backoff, then new claim</text>
+  <text x="510" y="1065">Five attempts including interruptions; isolated stage per attempt</text>
+  <path class="call" d="M760,1110 H500"/><text x="510" y="1094">Restart / lost copy job: validate and fence old execution</text>
+  <text x="510" y="1130">Safe copy: backoff + new stage; success evidence: resume publication</text>
+  <path class="call" d="M760,1170 H500"/><text x="510" y="1154">Permanent / exhausted: IRRECONCILABLE + failed complete</text>
+  <path class="call" d="M760,1220 H500"/><text x="510" y="1204">Unsafe publication / ownership: IRRECONCILABLE + reconcile</text>
+  <text x="510" y="1242">Manual reconciliation stays incomplete and blocks overlapping requests</text>
+  <text x="510" y="1270">Retain snapshot, abandoned stages and final payload; never DELETED</text>
+  <rect class="note" x="185" y="1315" width="730" height="60"/>
+  <text x="205" y="1338">Copy and move RPCs run outside claim transactions. Remote effects cannot be rolled back.</text>
+  <text x="205" y="1360">CONSTRUCTING persists during recoverable outages; source stays READY. No cross-process job polling.</text>
+</svg>
