@@ -1,5 +1,9 @@
 # Version History
 
+## Development
+
+* Added new Tango attribute: overall DLM health check.
+
 ## 2.5.1
 
 * Addressed more high vulnerabilities, by upgrading starlette and cryptography.
