@@ -9,6 +9,7 @@ from typing import cast
 
 import requests
 from ska_control_model import HealthState
+from ska_control_model.health_rollup import HealthRollup, health_report
 from sqlalchemy import func, select, text
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -96,10 +97,20 @@ class DLMMetrics(Device):
         """Return the health of the DLM outbox service."""
         return self._outbox_health_state
 
-    @attribute  # TODO: if any of the services are down, dlmHealthState is DEGRADED.
-    def dlmHealthState(self) -> HealthState:
-        """Return the overall health of the DLM subsystem."""
+    @attribute
+    def healthState(self) -> HealthState:
+        """Overall health state of the DLM subsystem.
+
+        FAILED – If all monitored services are FAILED or UNKNOWN.
+        DEGRADED – If some, but not all, monitored services are FAILED or UNKNOWN.
+        OK – If all monitored services are OK.
+        """
         return self._dlm_health_state
+
+    @attribute(max_dim_x=100)
+    def healthInfo(self) -> list[str]:
+        """Information about unhealthy DLM services."""
+        return self._health_info
 
     @attribute(max_dim_x=100)
     def storageEndPoints(self) -> list[str]:
@@ -138,7 +149,6 @@ class DLMMetrics(Device):
         self._request_health_state = HealthState.UNKNOWN
         self._rabbitmq_health_state = HealthState.UNKNOWN
         self._outbox_health_state = HealthState.UNKNOWN
-        self._dlm_health_state = HealthState.UNKNOWN
         self._storage_endpoints = []
         self._storage_used_pct = [float("nan"), float("nan")]
         self._migrations_in_progress = float("nan")
@@ -150,6 +160,41 @@ class DLMMetrics(Device):
         )
         self._health_thread.start()
         self.set_state(DevState.ON)  # Tango device is operational
+
+    def _init_health_rollup(self) -> None:
+        """Initialise the overall DLM health rollup."""
+        self._dlm_health_state = HealthState.UNKNOWN
+        self._health_info = []
+        self._health_rollup = HealthRollup(
+            sources=[  # collection of names
+                "postgres",
+                "postgrest",
+                "rclone",
+                "storage",
+                "migration",
+                "ingest",
+                "request",
+                "rabbitmq",
+            ],
+            thresholds=(0, 1, 1),
+            health_state_callback=self._health_state_changed,
+            health_summary_callback=self._health_summary_changed,
+        )
+        self._health_rollup.online = True
+
+    def _health_state_changed(self, health_state: HealthState) -> None:
+        """Update the overall DLM health state."""
+        self._dlm_health_state = health_state
+
+    def _health_summary_changed(self, summary: dict) -> None:
+        """Update the information about unhealthy DLM services.
+
+        The health_report() function automatically filters out healthy services and converts the
+        remaining health states into readable strings.
+        """
+        self._health_info = [
+            f"{service}: {state}" for service, state in health_report(summary).items()
+        ]
 
     def _update_health(self, service_name: str, check, *args):
         """Run a health check, update the corresponding state, and log any failures."""
@@ -232,6 +277,7 @@ class DLMMetrics(Device):
                     _check_http_health,
                     os.getenv("DLM_RABBITMQ_URL", "http://ska-dlm-rabbitmq:15672/").rstrip("/"),
                 )
+                self._update_overall_health()
 
                 # Logging the attributes. Can remove later.
                 logger.info("PostgreSQL HealthState: %s", self._postgres_health_state.name)
@@ -244,7 +290,10 @@ class DLMMetrics(Device):
                 logger.info("request HealthState: %s", self._request_health_state.name)
                 logger.info("rabbitmq HealthState: %s", self._rabbitmq_health_state.name)
                 logger.info("No. of migrations in progress: %s", self._migrations_in_progress)
-                logger.info("All storage endpoints: %s\n", self._storage_endpoints)
+                logger.info("All storage endpoints: %s", self._storage_endpoints)
+                logger.info("Overall DLM HealthState: %s\n", self._dlm_health_state.name)
+                if self._dlm_health_state != HealthState.OK:
+                    logger.info("Reason(s) for unhealthy DLM state: %s\n", self._health_info)
 
                 self._stop_event.wait(cast(int, self.polling_interval) / 1000)
 
@@ -294,6 +343,22 @@ class DLMMetrics(Device):
                 except Exception:  # pylint: disable=broad-exception-caught
                     logger.exception("Failed to read storage endpoints.")
                     self._storage_endpoints = []
+
+    def _update_overall_health(self) -> None:
+        """Update the health rollup with individual service health states."""
+        service_health = {
+            "postgres": self._postgres_health_state,
+            "postgrest": self._postgrest_health_state,
+            "rclone": self._rclone_health_state,
+            "storage": self._storage_health_state,
+            "migration": self._migration_health_state,
+            "ingest": self._ingest_health_state,
+            "request": self._request_health_state,
+            "rabbitmq": self._rabbitmq_health_state,
+        }
+
+        for service, state in service_health.items():
+            self._health_rollup.health_changed(service, state)
 
     def delete_device(self):
         """Stop background tasks when the Tango device shuts down."""

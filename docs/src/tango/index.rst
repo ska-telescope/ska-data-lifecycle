@@ -20,11 +20,17 @@ The device exposes the following attributes:
   - ``requestHealthState``
   - ``rabbitmqHealthState``
 
+* ``healthState``: Overall health state of the DLM subsystem.
+* ``healthInfo``: Information about the health of DLM services.
+
 * ``storageEndPoints``: List of registered storage endpoints.
 * ``migrationsInProgress``: Number of migrations currently in progress.
 
-.. * ``storageUsedPct``: Percentage of storage capacity used at each endpoint. (TODO)
-.. * ``dlmHealthState``: Overall health state of the DLM subsystem. (TODO)
-
 For deployment and configuration instructions, see
 :ref:`tango-helm-configuration`.
+
+.. note::
+
+   As of DLM version 2.5.1, the Tango device is available for deployment
+   but is not yet deployed in any production environment.
+
