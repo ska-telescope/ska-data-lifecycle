@@ -153,6 +153,9 @@ class DLMMetrics(Device):
         self._storage_used_pct = [float("nan"), float("nan")]
         self._migrations_in_progress = float("nan")
 
+        # Initialise overall health monitoring.
+        self._init_health_rollup()
+
         # Run periodic health checks in a background thread without blocking the Tango device:
         self._health_thread = Thread(
             target=self._health_update_loop,
