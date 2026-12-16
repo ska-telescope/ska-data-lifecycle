@@ -1,5 +1,9 @@
 # Version History
 
+## Development
+
+* Added two new Tango attributes: `healthState` for overall DLM health and `healthInfo` for reporting individual services that are not in an OK state.
+
 ## 2.5.1
 
 * Addressed more high vulnerabilities, by upgrading starlette and cryptography.

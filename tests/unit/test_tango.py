@@ -2,11 +2,12 @@
 
 # inspiredby:
 # https://gitlab.com/ska-telescope/sdp/ska-sdp-mock-receptor-devices/-/blob/main/tests/integration/test_mock_mccs_station_beam.py
-
+# pylint: disable=protected-access
 import json
 import logging
 import math
 import time
+from functools import partial
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -15,6 +16,7 @@ from tango.test_context import DeviceTestContext
 
 from ska_dlm import __version__
 from ska_dlm.dlm_tango.dlm_metrics_device import (
+    MONITORED_SERVICES,
     DLMMetrics,
     HealthState,
     _check_rclone_worker_connection,
@@ -50,18 +52,52 @@ def test_dlm_metrics(dlm_metrics_device):
 
 
 @pytest.mark.parametrize(
-    "service_name",
+    "failed_services, expected_health_state",
     [
-        "postgres",
-        "postgrest",
-        "rclone",
-        # "heuristics", # TODO: Heuristics daemon runs as a background process w/o an HTTP endpoint
-        "storage",
-        "migration",
-        "ingest",
-        "request",
-        "rabbitmq",
+        ((), HealthState.OK),
+        (("postgres",), HealthState.DEGRADED),
+        (("postgres", "rclone"), HealthState.DEGRADED),
+        (MONITORED_SERVICES, HealthState.FAILED),
     ],
+)
+def test_overall_health_state(failed_services, expected_health_state):
+    """Verify that overall DLM health reflects individual service health states."""
+    device = MagicMock(spec=DLMMetrics)
+
+    # Pass real callbacks to HealthRollup instead of MagicMock objects
+    device._health_state_changed = partial(DLMMetrics._health_state_changed, device)
+    device._health_summary_changed = partial(DLMMetrics._health_summary_changed, device)
+
+    DLMMetrics._init_health_rollup(device)
+
+    # Set individual service health states.
+    for service in MONITORED_SERVICES:
+        setattr(
+            device,
+            f"_{service}_health_state",
+            HealthState.FAILED if service in failed_services else HealthState.OK,
+        )
+
+    DLMMetrics._update_overall_health(device)
+
+    assert device._dlm_health_state == expected_health_state
+    assert sorted(device._health_info) == sorted(
+        f"{service}: FAILED" for service in failed_services
+    )
+
+    # Verify that overall DLM health recovers when all services become healthy.
+    for service in MONITORED_SERVICES:
+        setattr(device, f"_{service}_health_state", HealthState.OK)
+
+    DLMMetrics._update_overall_health(device)
+
+    assert device._dlm_health_state == HealthState.OK
+    assert device._health_info == []
+
+
+@pytest.mark.parametrize(
+    "service_name",
+    MONITORED_SERVICES,
 )
 def test_service_health_state(dlm_metrics_device, service_name):
     """Verify that the Tango device reports each service as healthy."""
@@ -118,7 +154,6 @@ async def test_count_active_migrations():
     session.execute.assert_awaited_once()
 
 
-# pylint: disable=protected-access
 @pytest.mark.asyncio
 async def test_postgres_health_failure():
     """Verify that a failed PostgreSQL health check results in failed database metrics."""
