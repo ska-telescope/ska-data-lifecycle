@@ -2,7 +2,7 @@
 
 ## Development
 
-* Added new Tango attribute: overall DLM health check.
+* Added two new Tango attributes: `healthState` for overall DLM health and `healthInfo` for reporting individual services that are not in an OK state.
 
 ## 2.5.1
 

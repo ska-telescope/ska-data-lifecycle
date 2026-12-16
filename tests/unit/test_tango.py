@@ -16,6 +16,7 @@ from tango.test_context import DeviceTestContext
 
 from ska_dlm import __version__
 from ska_dlm.dlm_tango.dlm_metrics_device import (
+    MONITORED_SERVICES,
     DLMMetrics,
     HealthState,
     _check_rclone_worker_connection,
@@ -53,47 +54,24 @@ def test_dlm_metrics(dlm_metrics_device):
 @pytest.mark.parametrize(
     "failed_services, expected_health_state",
     [
-        ([], HealthState.OK),
-        (["postgres"], HealthState.DEGRADED),
-        (["postgres", "rclone"], HealthState.DEGRADED),
-        (
-            [
-                "postgres",
-                "postgrest",
-                "rclone",
-                "storage",
-                "migration",
-                "ingest",
-                "request",
-                "rabbitmq",
-            ],
-            HealthState.FAILED,
-        ),
+        ((), HealthState.OK),
+        (("postgres",), HealthState.DEGRADED),
+        (("postgres", "rclone"), HealthState.DEGRADED),
+        (MONITORED_SERVICES, HealthState.FAILED),
     ],
 )
 def test_overall_health_state(failed_services, expected_health_state):
     """Verify that overall DLM health reflects individual service health states."""
     device = MagicMock(spec=DLMMetrics)
 
-    # HealthRollup receives actual bound Python methods as callbacks, instead of MagicMock objects
+    # Pass real callbacks to HealthRollup instead of MagicMock objects
     device._health_state_changed = partial(DLMMetrics._health_state_changed, device)
     device._health_summary_changed = partial(DLMMetrics._health_summary_changed, device)
 
     DLMMetrics._init_health_rollup(device)
 
-    services = [
-        "postgres",
-        "postgrest",
-        "rclone",
-        "storage",
-        "migration",
-        "ingest",
-        "request",
-        "rabbitmq",
-    ]
-
     # Set individual service health states.
-    for service in services:
+    for service in MONITORED_SERVICES:
         setattr(
             device,
             f"_{service}_health_state",
@@ -108,7 +86,7 @@ def test_overall_health_state(failed_services, expected_health_state):
     )
 
     # Verify that overall DLM health recovers when all services become healthy.
-    for service in services:
+    for service in MONITORED_SERVICES:
         setattr(device, f"_{service}_health_state", HealthState.OK)
 
     DLMMetrics._update_overall_health(device)
@@ -119,17 +97,7 @@ def test_overall_health_state(failed_services, expected_health_state):
 
 @pytest.mark.parametrize(
     "service_name",
-    [
-        "postgres",
-        "postgrest",
-        "rclone",
-        # "heuristics", # TODO: Heuristics daemon runs as a background process w/o an HTTP endpoint
-        "storage",
-        "migration",
-        "ingest",
-        "request",
-        "rabbitmq",
-    ],
+    MONITORED_SERVICES,
 )
 def test_service_health_state(dlm_metrics_device, service_name):
     """Verify that the Tango device reports each service as healthy."""

@@ -23,6 +23,17 @@ from ska_dlm.dlm_migration.rclone_worker_constants import RCLONE_WORKER_APPLICAT
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
 
+MONITORED_SERVICES = (
+    "postgres",
+    "postgrest",
+    "rclone",
+    "storage",
+    "migration",
+    "ingest",
+    "request",
+    "rabbitmq",
+)
+
 
 class DLMMetrics(Device):
     """Tango device exposing DLM service health information."""
@@ -169,16 +180,7 @@ class DLMMetrics(Device):
         self._dlm_health_state = HealthState.UNKNOWN
         self._health_info = []
         self._health_rollup = HealthRollup(
-            sources=[  # collection of names
-                "postgres",
-                "postgrest",
-                "rclone",
-                "storage",
-                "migration",
-                "ingest",
-                "request",
-                "rabbitmq",
-            ],
+            sources=MONITORED_SERVICES,
             thresholds=(0, 1, 1),
             health_state_callback=self._health_state_changed,
             health_summary_callback=self._health_summary_changed,
@@ -347,21 +349,11 @@ class DLMMetrics(Device):
                     logger.exception("Failed to read storage endpoints.")
                     self._storage_endpoints = []
 
-    def _update_overall_health(self) -> None:
-        """Update the health rollup with individual service health states."""
-        service_health = {
-            "postgres": self._postgres_health_state,
-            "postgrest": self._postgrest_health_state,
-            "rclone": self._rclone_health_state,
-            "storage": self._storage_health_state,
-            "migration": self._migration_health_state,
-            "ingest": self._ingest_health_state,
-            "request": self._request_health_state,
-            "rabbitmq": self._rabbitmq_health_state,
-        }
-
-        for service, state in service_health.items():
-            self._health_rollup.health_changed(service, state)
+    def _update_overall_health(self):
+        """Update overall DLM health based on individual service health states."""
+        for service in MONITORED_SERVICES:
+            health_state = getattr(self, f"_{service}_health_state")
+            self._health_rollup.health_changed(service, health_state)
 
     def delete_device(self):
         """Stop background tasks when the Tango device shuts down."""

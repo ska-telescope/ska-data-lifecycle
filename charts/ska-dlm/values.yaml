@@ -45,7 +45,7 @@ ingest:
   component: ingest
   subsystem: data-lifecycle-management
   image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
-  version: "18a089c9"
+  version: "0d7d97a7"
   imagePullPolicy: Always
   replicas: 1
   securityContext:
@@ -55,7 +55,7 @@ storage:
   component: storage
   subsystem: data-lifecycle-management
   image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
-  version: "18a089c9"
+  version: "0d7d97a7"
   imagePullPolicy: Always
   replicas: 1
   securityContext:
@@ -102,7 +102,7 @@ migration:
   component: migration
   subsystem: data-lifecycle-management
   image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
-  version: "18a089c9"
+  version: "0d7d97a7"
   imagePullPolicy: Always
   replicas: 1
 
@@ -110,7 +110,7 @@ request:
   component: request
   subsystem: data-lifecycle-management
   image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
-  version: "18a089c9"
+  version: "0d7d97a7"
   imagePullPolicy: Always
   replicas: 1
 
@@ -149,7 +149,7 @@ heuristics:
   component: heuristics
   subsystem: data-lifecycle-management
   image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
-  version: "18a089c9"
+  version: "0d7d97a7"
   imagePullPolicy: Always
   replicas: 1
   securityContext:
@@ -213,7 +213,7 @@ rcloneWorker:
   component: rclone-worker
   subsystem: data-lifecycle-management
   image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
-  version: "18a089c9"
+  version: "0d7d97a7"
   imagePullPolicy: Always
   replicas: 1
   pollInterval: 10
@@ -248,7 +248,7 @@ outbox:
   component: outbox
   subsystem: data-lifecycle-management
   image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle
-  version: "18a089c9"
+  version: "0d7d97a7"
   imagePullPolicy: Always
   replicas: 1
   rabbitmq:
@@ -262,7 +262,7 @@ gateway:
   component: gateway
   subsystem: data-lifecycle-management
   image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle-test-gateway
-  version: "18a089c9"
+  version: "0d7d97a7"
   imagePullPolicy: Always
   replicas: 1
   secret:
@@ -273,7 +273,7 @@ keycloak:
   component: keycloak
   subsystem: data-lifecycle-management
   image: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle-test-keycloak
-  version: "18a089c9"
+  version: "0d7d97a7"
   imagePullPolicy: Always
   replicas: 1
   use_https: true
@@ -298,12 +298,12 @@ ska-tango-devices:
       image:
         registry: registry.gitlab.com/ska-telescope/ska-data-lifecycle
         name: ska-data-lifecycle
-        tag: 2.5.1-dev.c18a089c9
+        tag: 2.5.1-dev.c0d7d97a7
         imagePullPolicy: IfNotPresent
       device_classes:
         - 'ska_dlm.dlm_tango.dlm_metrics_device.DLMMetrics'
       env:
-        DLM_IMAGE: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle:18a089c9
+        DLM_IMAGE: registry.gitlab.com/ska-telescope/ska-data-lifecycle/ska-data-lifecycle:0d7d97a7
         DLM_SKIP_CONFIG: "true" # Temporary workaround while src/ska_dlm/config.yaml is being phased out
         # TODO: Figure out how to derive service URL's from the Helm release name instead of hardcoding it.
         DLM_POSTGREST_URL: "http://{{ .Release.Name }}-postgrest/" # Service port 80, forwarding to container port 3001
